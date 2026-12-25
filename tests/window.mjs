@@ -15,12 +15,23 @@ const pictures = process.argv[2];
 const built = process.env.ARIA_BUILT ?? "target/release";
 const temp = mkdtempSync(join(tmpdir(), "aria-window-"));
 
+const LIST = "HKCU\\Software\\io.github.lunahaze-ai.aria.test";
+const registry = (...args) => spawnSync("reg", args, { encoding: "utf8" }).stdout;
+registry("delete", LIST, "/f");
+const known = join(process.env.LOCALAPPDATA, "io.github.lunahaze-ai.aria.test", "startup");
+rmSync(known, { force: true });
+
 const cli = spawn(join(built, "aria-cli.exe"), ["peer"]);
 const said = [];
 cli.stdout.on("data", (d) => said.push(...String(d).split(/\r?\n/).filter(Boolean)));
 cli.stderr.on("data", (d) => console.log("peer:", String(d).trim()));
 await until("the stand-in is ready", async () => said.includes("ready") || said);
 
+/** The page does not know whether its window is hidden, but Windows does. */
+const visible = async (pid = app.pid) => {
+  const ask = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests/popover.ps1", String(pid)];
+  return spawnSync("powershell", ask, { encoding: "utf8" }).stdout.trim();
+};
 const env = {
   ...process.env,
   ARIA_PROFILE: "test listener",
@@ -63,6 +74,22 @@ try {
     const all = await text();
     return (all.includes("test sender 1") && all.includes("test sender 2")) || all;
   });
+  // In the tests' own list, which Windows does not read.
+  const starts = () => page.run(`${label("Start with Windows")}.ariaChecked`);
+  const command = () => registry("query", `${LIST}\\Run`, "/v", "Aria").match(/REG_SZ\s+(.*?)\r?\n/)?.[1];
+  const start = (...args) => new Promise((done) => spawn(join(built, "aria.exe"), args, { env }).on("exit", done));
+  const closeAndOpen = async () => {
+    await page.run(`window.__TAURI__.core.invoke("hide")`);
+    await until("the popover closes", async () => (await visible()) === "hidden" || visible());
+    await start();
+    await until("and opens again", async () => (await visible()) === "visible" || visible());
+  };
+  await until("with a computer added, Aria starts with Windows and says so", shows("Aria is ready after every restart."));
+  check("with the switch beside it", (await starts()) === "true", await starts());
+  check("and Windows knows", /^"[^"]+aria\.exe" --quiet$/i.test(command() ?? ""), command());
+  await picture("0-startup");
+  await closeAndOpen();
+  await until("it says so only once", shows("Start with Windows", false));
   const rest = (await text()).split(/\n+/).filter(Boolean).join("|");
   check("at rest there are only names", rest === "Aria|⋯|test sender 1|test sender 2", rest);
   await picture("1-off");
@@ -121,8 +148,29 @@ try {
   await click("More options");
   await until("the menu says so too", shows("Blocked"));
   await picture("4-more");
-  const switches = await page.run("document.querySelectorAll('#menu [role=switch]').length");
-  check("the menu has no switches", switches === 0, switches);
+  const switches = await page.run("[...document.querySelectorAll('#menu [role=switch]')].map((s) => s.ariaLabel).join()");
+  check("the menu has one switch", switches === "Start with Windows", switches);
+  await click("Start with Windows");
+  await until("switching it off removes it", async () => !command() || command());
+  await click("Start with Windows");
+  await until("switching it on tells Windows", async () => /^"[^"]+aria\.exe" --quiet$/i.test(command() ?? "") || command());
+  await sleep(500);
+  check("and the switch stays on", (await starts()) === "true", await starts());
+  registry("add", `${LIST}\\Explorer\\StartupApproved\\Run`, "/v", "Aria", "/t", "REG_BINARY", "/d", "030000000000000000000000", "/f");
+  await until("switched off in Windows' settings, it shows that", async () => (await starts()) === "false" || starts());
+  await click("Start with Windows");
+  await sleep(500);
+  check("and can be switched on again here", (await starts()) === "true", await starts());
+  await page.run(`window.__TAURI__.core.invoke("hide")`);
+  await until("the popover is closed", async () => (await visible()) === "hidden" || visible());
+  await start("--quiet");
+  await sleep(700);
+  check("started by Windows, it opens nothing", (await visible()) === "hidden", await visible());
+  await start();
+  await until("started by hand, it opens", async () => (await visible()) === "visible" || visible());
+  await click("More options");
+  await click("Start with Windows");
+  await until("switched off, it stays off when computers are added later", async () => !command() || command());
   const twice = await page.run(`[...document.querySelectorAll("#popover *")]
     .filter((e) => e.offsetParent && e.firstChild?.nodeValue === "test sender 1").length`);
   check("each computer is on the screen once", twice === 1, twice);
@@ -277,10 +325,22 @@ try {
   check("everything to click has a name", nameless === 0, nameless);
   check("the page reported no errors", page.errors.length === 0, page.errors);
 
+  check("adding computers again did not switch on Start with Windows", !command(), command());
+
   const before = Date.now();
   await click("Quit Aria").catch(() => {});
   const ended = await Promise.race([exited, sleep(8000).then(() => "still running")]);
   check(`it quits (${Date.now() - before} ms)`, ended === 0, ended);
+
+  const quiet = spawn(join(built, "aria.exe"), ["--quiet"], { env });
+  const over = new Promise((done) => quiet.on("exit", done));
+  const hidden = await attach(DEBUG);
+  await sleep(1500);
+  const state = await visible(quiet.pid);
+  check("started by Windows, Aria opens only its icon", state === "hidden", state);
+  await hidden.run(`window.__TAURI__.core.invoke("quit")`).catch(() => {});
+  check("and quits as well", (await Promise.race([over, sleep(8000)])) === 0);
+  if (quiet.exitCode === null) quiet.kill();
 } catch (e) {
   check("the test ran to its end", false, e.stack);
 } finally {
@@ -289,6 +349,8 @@ try {
   await Promise.race([new Promise((done) => cli.on("exit", done)), sleep(3000)]);
 }
 rmSync(temp, { recursive: true, force: true });
+registry("delete", LIST, "/f");
+rmSync(known, { force: true });
 const keys = spawnSync("cmdkey", ["/list"], { encoding: "utf8" }).stdout;
 check("no test keys are left", !/test (listener|sender)/.test(keys));
 verdict();

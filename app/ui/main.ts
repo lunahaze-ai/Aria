@@ -43,6 +43,10 @@ interface View {
   pairing: Pairing | null;
   problem: string | null;
   update: Update;
+  /** Null where this cannot be chosen. */
+  startup: boolean | null;
+  /** It was switched on just now, by itself. */
+  startupIsNews: boolean;
 }
 
 type UpdateStage = keyof typeof text.update;
@@ -291,6 +295,23 @@ function line(words: string, label: string, onClick: () => void, name = label): 
   return element;
 }
 
+function startupRow(news?: "news"): HTMLElement {
+  const row = make("div", "line");
+  const words = make("span", "", text.startup);
+  if (news) words.append(make("small"));
+  const change = toggle(text.startup, async (on) => {
+    startsWithWindows(row, await core.invoke<boolean>("start_with_windows", { on }));
+  });
+  row.append(words, change);
+  return row;
+}
+
+function startsWithWindows(row: HTMLElement, on: boolean) {
+  row.querySelector(".switch")!.setAttribute("aria-checked", String(on));
+  const small = row.querySelector("small");
+  if (small) say(small, text.startupNews(on));
+}
+
 /** The only place where an update asks for attention: once it is ready, or the user started it. */
 function updateNews(view: View): { key: string; create: () => HTMLElement } | null {
   const { stage, version, next, later, updated } = view.update;
@@ -362,7 +383,16 @@ function show(view: View) {
     alerts.push({ key: "none", create: () => button(text.add, "wide", add) });
   }
   const news = updateNews(view);
-  keep(byId("news"), news ? [news] : [], (n) => n.key, (n) => n.create());
+  const allNews: Alert[] = news ? [news] : [];
+  if (view.startupIsNews && view.startup !== null) {
+    const on = view.startup;
+    allNews.push({
+      key: "startup",
+      create: () => startupRow("news"),
+      update: (row) => startsWithWindows(row, on),
+    });
+  }
+  keep(byId("news"), allNews, (n) => n.key, (n) => n.create(), (e, n) => n.update?.(e));
   const pairingHadFocus = document.activeElement?.closest(".pairing");
   keep(byId("alerts"), alerts, (a) => a.key, (a) => a.create(), (e, a) => a.update?.(e));
   // The next card takes over the focus, on the button that does no harm.
@@ -385,8 +415,11 @@ const permission = (c: Computer) => (c.allowed ? "allowed" : c.stopped ? "blocke
 /** What is rarely needed: who may listen, how good the connection is, and removing. */
 function showMenu(view: View) {
   const canAdd = view.computers.length > 0 && !view.pairing;
-  type Entry = Computer | "add" | "update" | "quit";
-  const entries: Entry[] = [...view.computers, ...(canAdd ? (["add"] as const) : []), "update", "quit"];
+  type Entry = Computer | "add" | "startup" | "update" | "quit";
+  const entries: Entry[] = [...view.computers];
+  if (canAdd) entries.push("add");
+  if (view.startup !== null) entries.push("startup");
+  entries.push("update", "quit");
   const hadFocus = document.activeElement?.closest<HTMLElement>("#menu > *")?.dataset.key;
   const id = (key: string) => key.split(" ")[0]!;
   keep(
@@ -398,6 +431,9 @@ function showMenu(view: View) {
       if (e === "quit") return button(text.quit, "plain", () => void core.invoke("quit"));
       if (e === "add") {
         return button(text.add, "plain", add);
+      }
+      if (e === "startup") {
+        return startupRow();
       }
       if (e === "update") {
         const { stage, version, next, percent } = view.update;
@@ -436,6 +472,9 @@ function showMenu(view: View) {
       return row;
     },
     (row, e) => {
+      if (e === "startup") {
+        startsWithWindows(row, view.startup!);
+      }
       const small = row.querySelector("small");
       const { stage, next, percent } = view.update;
       if (e === "update" && small && stage !== "off") say(small, text.update[stage](next, percent)[0]!);

@@ -80,6 +80,10 @@ export const text = {
   remove: "Remove",
   removeOne: (name: string) => `Remove ${name}`,
   removeSure: (name: string) => `Remove ${name}?`,
+  startup: "Start with Windows",
+  /** Shown once, after the first computer has been added. */
+  startupNews: (on: boolean) =>
+    on ? `${PRODUCT} is ready after every restart.` : `Open ${PRODUCT} yourself after a restart.`,
   version: (version: string) => `${PRODUCT} ${version}`,
   /** In the menu: what is known, and the one thing to do about it. */
   update: {

@@ -5,6 +5,7 @@
 #[global_allocator]
 static GUARD: aria_engine::Guard = aria_engine::Guard;
 
+mod startup;
 mod tray;
 mod update;
 
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use aria_engine::engine::{Engine, Options, View};
 use aria_update::{Update, Updater};
 use serde::Serialize;
+use startup::Startup;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
 const POPOVER: &str = "popover";
@@ -84,16 +86,23 @@ fn options() -> Result<Options, Box<dyn std::error::Error>> {
 
 /// Everything the popover shows.
 #[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Shown {
     #[serde(flatten)]
     view: View,
     update: Update,
+    /// Whether Windows starts Aria.
+    startup: Option<bool>,
+    startup_is_news: bool,
 }
 
 fn shown(app: &AppHandle) -> Shown {
+    let startup = app.state::<Startup>();
     Shown {
         view: app.state::<Aria>().view(),
         update: app.state::<Updater>().update(),
+        startup: startup.is_on(),
+        startup_is_news: startup.is_news(),
     }
 }
 
@@ -164,6 +173,9 @@ fn watch(app: &AppHandle) {
         }
         let now = shown(app);
         tray::update(app, &now.view);
+        if !now.view.computers.is_empty() && now.view.pairing.is_none() {
+            app.state::<Startup>().useful();
+        }
         let open = tray::is_open(app);
         if !open {
             last = None;
@@ -183,8 +195,10 @@ fn main() {
     }
     let app = tauri::Builder::default()
         // Must come first. Starting Aria again opens the popover of the copy that runs.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            tray::open(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|a| a == startup::QUIET) {
+                tray::open(app);
+            }
         }))
         .manage(Aria::default())
         .manage(tray::Popover::default())
@@ -194,10 +208,12 @@ fn main() {
             fit,
             hide,
             quit,
-            update::update
+            update::update,
+            startup::start_with_windows
         ])
         .setup(|app| {
             app.manage(update::start(app.handle())?);
+            app.manage(Startup::new(app.handle())?);
             tray::create(app)?;
             WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::App("index.html".into()))
                 .title("Aria")
@@ -211,8 +227,11 @@ fn main() {
                 .visible(false)
                 .build()?;
             app.state::<Aria>().start();
-            // Started by hand, so show where it lives.
-            tray::open(app.handle());
+            // Started by hand, or new after an update: show where it lives.
+            let quiet = std::env::args().any(|a| a == startup::QUIET);
+            if !quiet || app.state::<Updater>().update().updated {
+                tray::open(app.handle());
+            }
             let handle = app.handle().clone();
             thread::spawn(move || watch(&handle));
             Ok(())

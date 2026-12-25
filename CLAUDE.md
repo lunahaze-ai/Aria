@@ -13,7 +13,7 @@ cargo test                                               # includes 8 simulated 
 cargo build --release                                          # standalone target/release/aria-cli.exe
 npm ci --prefix app                                      # once, for the app; needs Node
 cargo build --release -p aria                            # the tray app, target/release/aria.exe
-node tests/window.mjs                                    # clicks through the app, about 30 s; your own Aria may keep running
+node tests/window.mjs                                    # clicks through the app, about 45 s; your own Aria may keep running
 node tests/update.mjs                                    # updates a copy of the app from a local server, about 40 s; its first lines say what to build
 cargo test -p aria-update -- --ignored                   # reads from the real GitHub
 node app/icons/draw.mjs                                  # redraws all icons from app/icons/mark.svg; needs Edge

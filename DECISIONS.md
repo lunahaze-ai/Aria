@@ -234,6 +234,18 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-25: Start with Windows
+
+**Decision, by the user:** Aria can start with Windows. As the brief asks, it is switched on once, after the first computer has been added, and the popover says so with the switch beside it.
+
+- **Why then:** without another computer there is nothing to be ready for. Someone who added a computer before this version gets the same line once.
+- **After that only the user changes it,** in the "⋯" menu. The file `startup` in Aria's local data folder remembers that the choice is known.
+- **How:** a value in the user's `Run` list in the registry. It needs no administrator, and Windows shows it in Settings and Task Manager. If it is switched off there, Aria shows it as off.
+- **Quiet:** Windows starts `aria.exe --quiet`, which opens nothing. Starting by hand and the first start after an update still open the popover.
+- **Moved file:** if the listed file no longer exists, the next start by hand corrects the path.
+
+**Evidence:** `tests/window.mjs` covers this with a list of its own that Windows does not read. A real sign-in has not been tried. The switch in Windows' settings relies on `StartupApproved`, which Microsoft does not document.
+
 ## 2026-12-25: No release key
 
 **Decision, by the user:** no key, password or signature file, for whoever publishes or for anyone who uses Aria. Updates stay automatic. This replaces "Trust" and "The secret key" in "Updates from GitHub releases".

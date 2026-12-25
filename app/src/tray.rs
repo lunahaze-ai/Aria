@@ -100,6 +100,7 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
         let _ = app.emit_to(POPOVER, "closed", ());
         *lock(&app.state::<Popover>().closed) = Some(Instant::now());
+        app.state::<crate::Startup>().seen();
     }
 }
 
