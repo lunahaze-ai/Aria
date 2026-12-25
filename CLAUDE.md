@@ -19,6 +19,7 @@ cargo run --release -p aria-cli -- stream-suite churn    # capture gaps when oth
 cargo run --release -p aria-cli -- stream-suite settled  # delay once the buffer has settled, about 1 min
 cargo run --release -p aria-cli -- stream-suite mix      # two senders at once, about 12 s
 cargo run --release -p aria-cli -- stream-suite share    # sharing all sound, within this PC; keep other apps silent
+cargo run --release -p aria-cli -- stream-suite both     # sharing and listening at once: no echo, 30 s; keep other apps silent
 cargo run --release -p aria-cli -- stream-suite idle     # sharing silence: packets and processor load, 25 s
 cargo run --release -p aria-cli -- switch-suite          # switching capture mode by role, about 10 s
 ```
@@ -30,6 +31,7 @@ aria-cli pair                 # on the listener; then `aria-cli pair <its name o
 aria-cli listen 60
 aria-cli send <listener name or address> 60
 aria-cli share <listener name or address>       # everything this computer plays, after a yes
+aria-cli both <other computer>                  # share and listen at once; run it on both
 aria-cli find                 # computers that are listening or pairing now
 aria-cli listen 3600 0.0.0.0 target/times.txt   # also save when each packet arrived
 aria-cli replay target/times.txt                # try the current buffer on those times
@@ -51,8 +53,8 @@ If it is force-killed midway, check the Windows volume by hand.
 
 - `crates/aria-core` makes no OS calls, so everything in it can be simulated.
 - `crates/aria-net` holds the protocol. Do not invent cryptography, and never log keys or pairing digits.
-- There is no unencrypted mode; do not add one. `send` captures only its test-tone child process. Only `share` may capture everything, and only after a yes on that computer. Tests that capture everything stay on 127.0.0.1.
-- `share` and `listen` must never run at once as separate programs, or sound echoes. Keep the lock in `share::claim`.
+- There is no unencrypted mode; do not add one. `send` captures only its test-tone child process. Only `share` and `both` may capture everything, and only after a yes on that computer. Tests that capture everything stay on 127.0.0.1.
+- `share` and `listen` must never run at once as separate programs, or sound echoes. Keep the lock in `share::claim`. To do both, use `both`. All sharing goes through `roles::capture`.
 - On Windows, do not add libraries that use `mio` or `tokio` networking: they crash where a VPN has hooked Winsock. See `DECISIONS.md`.
 - Names found on the network are untrusted; only the stored key says who a computer is.
 - Tests that need stored keys use their own `ARIA_PROFILE` and erase it. Never touch the user's own keys.

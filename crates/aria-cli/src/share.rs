@@ -1,5 +1,6 @@
 //! Shares everything this computer plays with one paired computer, after a clear yes.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs::File;
 use std::io::{IsTerminal, Write};
@@ -8,13 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aria_net::link::Status;
+use aria_net::link::{Server, Status, Transmitter};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_core::BOOL;
 
-use crate::keys;
+use crate::roles::{self, Event, Role, Speaker};
 use crate::stream::{Sender, connect};
-use crate::win::{AudioPriority, Tap};
+use crate::{keys, listen};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -98,7 +99,89 @@ fn show(notice: &Notice, name: &str) {
 /// Shares until stopped, or for `secs`.
 pub fn run(who: &str, secs: Option<f64>) -> Outcome {
     let _claim = claim(true)?;
-    let link = connect(who)?;
+    println!("looking for {who}");
+    share(connect(who)?, secs, &Role::default())
+}
+
+/// How long to stay ready to play after the last computer has left, since it may come back.
+const LINGER: Duration = Duration::from_secs(10);
+
+/// Shares with `who`, and plays what paired computers send here, without sending that back.
+pub fn both(who: &str, secs: Option<f64>, ip: &str) -> Outcome {
+    // Any other copy of Aria that plays or shares here would cause an echo.
+    let _claim = claim(true)?;
+    let _ = keys::may_answer(who)?; // fail now, not again and again, if it is not paired
+    let identity = Arc::new(keys::store()?.identity()?);
+    let server = Server::open(ip.parse()?, crate::PORT, identity, keys::is_paired)?;
+    let _announcement = (ip == "0.0.0.0").then(keys::announce);
+    let (role, done) = (Role::default(), AtomicBool::new(false));
+    thread::scope(|s| {
+        let listener = s.spawn(|| {
+            let ended = hear(server, &role, &done).map_err(|e| e.to_string());
+            if let Err(e) = &ended {
+                eprintln!("stopped listening: {e}");
+            }
+            ended
+        });
+        let shared = wait_for(who, &listener).and_then(|link| share(link, secs, &role));
+        done.store(true, Relaxed);
+        let heard = listener.join().map_err(|_| "listening failed")?;
+        shared?;
+        Ok(heard?)
+    })
+}
+
+/// Tries until the other computer runs Aria too, since one of the two has to be first.
+fn wait_for<T>(
+    who: &str,
+    listener: &thread::ScopedJoinHandle<T>,
+) -> Result<Transmitter, Box<dyn Error>> {
+    let mut told = String::new();
+    loop {
+        let problem = match connect(who) {
+            Ok(link) => return Ok(link),
+            Err(e) => e.to_string(),
+        };
+        if listener.is_finished() {
+            return Err("nothing was shared".into());
+        }
+        if problem != told {
+            println!("waiting for {who}, Ctrl+C stops ({problem})");
+            told = problem;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Plays paired computers while any is connected, until `done`.
+fn hear(mut server: Server, role: &Role, done: &AtomicBool) -> Outcome {
+    let mut speaker = Speaker::default();
+    let mut last: Option<Instant> = None;
+    let mut failed: Option<Instant> = None;
+    let running = || !done.load(Relaxed);
+    listen::receive(&mut server, running, keys::name_of, |connected, packet| {
+        if connected {
+            last = Some(Instant::now());
+        }
+        let wanted = last.is_some_and(|t| t.elapsed() < LINGER);
+        // Without an output, try again now and then.
+        if failed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            let result = speaker.update(role, wanted);
+            if let (Err(e), None) = (&result, failed) {
+                println!("cannot play here yet: {e}");
+            }
+            failed = result.is_err().then(Instant::now);
+        }
+        if let (Some(player), Some(packet)) = (&mut speaker.player, packet) {
+            player.push(&packet);
+        }
+        Ok(())
+    })?;
+    speaker.update(role, false)
+}
+
+/// Asks, then sends everything this computer plays, apart from what Aria itself plays.
+fn share(link: Transmitter, secs: Option<f64>, role: &Role) -> Outcome {
     let name = keys::name_of(link.peer());
     println!("\n  Share everything this computer plays with {name}?");
     println!("  That includes calls, videos, music and notification sounds.\n");
@@ -114,7 +197,7 @@ pub fn run(who: &str, secs: Option<f64>) -> Outcome {
     let title = name.clone();
     let window = thread::spawn(move || show(&shown, &title));
     let mut sender = Sender::new(link);
-    let ended = capture(&mut sender, secs, &notice);
+    let ended = capture(&mut sender, secs, &notice, role);
     notice.done.store(true, Relaxed);
     let _ = window.join();
     sender.report();
@@ -135,44 +218,32 @@ fn capture(
     sender: &mut Sender,
     secs: Option<f64>,
     notice: &Notice,
+    role: &Role,
 ) -> Result<Option<aria_net::Error>, Box<dyn Error>> {
-    let _priority = AudioPriority::new()?;
     let start = Instant::now();
-    let running = || !STOP.load(Relaxed) && secs.is_none_or(|s| start.elapsed().as_secs_f64() < s);
-    let mut tap: Option<Tap> = None;
-    let mut checked = Instant::now();
-    while running() {
-        match sender.link.status() {
+    let sender = RefCell::new(sender);
+    let mut ended = None;
+    let running = || {
+        match sender.borrow().link.status() {
             Some(Status::Lost) => notice.away.store(true, Relaxed),
             Some(Status::Back) => notice.away.store(false, Relaxed),
-            Some(Status::Ended(e)) => return Ok(Some(e)),
+            Some(Status::Ended(e)) => ended = Some(e),
             None => {}
         }
-        // The user may switch to another output, or unplug this one.
-        if checked.elapsed() > Duration::from_secs(1) {
-            checked = Instant::now();
-            if tap.as_ref().is_some_and(|t| !t.is_default()) {
-                tap = None;
-            }
+        let on = secs.is_none_or(|s| start.elapsed().as_secs_f64() < s);
+        on && ended.is_none() && !STOP.load(Relaxed)
+    };
+    let sink = |samples: &[f32]| {
+        let loudest = samples.iter().fold(0f32, |a, s| a.max(s.abs()));
+        notice.loudest.fetch_max(loudest.to_bits(), Relaxed);
+        sender.borrow_mut().push(samples);
+    };
+    roles::capture(role, running, sink, |event| {
+        if let Event::Output(there) = event {
+            notice.no_output.store(!there, Relaxed);
         }
-        let Some(t) = &mut tap else {
-            tap = Tap::open().ok();
-            notice.no_output.store(tap.is_none(), Relaxed);
-            if tap.is_none() {
-                thread::sleep(Duration::from_millis(300));
-            }
-            continue;
-        };
-        let read = t.read(|samples| {
-            let loudest = samples.iter().fold(0f32, |a, s| a.max(s.abs()));
-            notice.loudest.fetch_max(loudest.to_bits(), Relaxed);
-            sender.push(samples);
-        });
-        if read.is_err() {
-            tap = None; // the output has gone; find the new one
-        }
-    }
-    Ok(None)
+    })?;
+    Ok(ended)
 }
 
 #[cfg(test)]

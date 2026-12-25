@@ -228,11 +228,38 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - `send` stays as the test-tone command.
 - Ordinary loopback delivers nothing while the PC is silent, which the listener would take for network trouble. So `share` plays digital silence itself, which keeps the capture running.
 - It follows the default output within about a second, and waits if there is none.
-- `share` refuses to run while `listen` runs on the same computer, and the other way round. In two separate programs the received sound would be sent back out. Doing both at once needs the role switching to be used inside one program.
+- `share` refuses to run while `listen` runs on the same computer, and the other way round. In two separate programs the received sound would be sent back out. To do both at once, use `both` (see "Sharing and listening at once").
 
 **Evidence on one PC, over 127.0.0.1:** `stream-suite share`. Answering no sent 0 samples. After a yes, 6.0 s arrived with 0 packets lost, and known noise from another app matched the source throughout. No packet came before the answer.
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
+
+## 2026-12-24: Sharing and listening at once
+
+**Choice**
+- `both <name>` shares with that computer and plays what paired computers send, in one program. Run it on both computers; either may start first.
+- While another computer is connected, capture leaves out Aria's own playback (exclude mode). Remote sound plays only once that is confirmed. Ten seconds after the last computer leaves, capture returns to ordinary loopback, which has no Windows gaps.
+- `share` and `both` use the same capture code, `roles::capture`. It also follows a changed output, keeping its mode.
+- It asks before sharing. Before the yes, nothing is sent or played. Answering no ends the program, listening included.
+- It ends when the other computer stops listening, as `share` does.
+- It holds the same lock as `share`, so no second copy of Aria can listen or share on that computer.
+
+**Evidence on one PC:** `stream-suite both`. The test takes the part of the other computer, because two copies on one PC would really echo.
+
+| | Real code | Exclusion removed on purpose |
+|---|---|---|
+| Other computer's tone, as played here | -40.0 dB | -40.0 dB |
+| The same tone in what was shared | -95 to -108 dB | -48.7 dB, test fails |
+
+- The -95 dB is not a trace of the tone: the shared sound was compared with its source sample by sample, and matched to within -80 dB throughout.
+- 0 packets before the yes, 0 lost, no gaps in playback. Playback delay was a steady 40 ms after arrival.
+- Sharing and playing used 1.1 to 1.5% of one core. The goal is 5%.
+
+**Known limits**
+- Windows' exclude mode can insert 31 ms of silence in what is shared when another app starts or stops playing. This happens only while another computer is connected.
+- The first fraction of a second from a computer that has just connected is not played, while capture switches over.
+
+**Not tested:** two real computers sharing with each other, changing the output while doing both, three or more computers, and Ctrl+C.
 
 ## 2026-12-24: Nothing is sent while nothing plays
 
@@ -245,7 +272,7 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 **Evidence**
 - Simulated: pauses from 0.505 to 40 s, with and without earlier Wi-Fi trouble. No extra faults, no added delay, and the first quarter of a millisecond after each pause was always heard. The test failed as it should when each of the three fixes was taken out.
 - Real sound on one PC (`stream-suite share`): the start of the noise after 2 s of silence arrived complete.
-- `stream-suite idle`: 100 packets in 25 s instead of about 5,000. The link stayed up. Sharing used 0.19% of one core, start included; the goal is 0.5%.
+- `stream-suite idle`: 100 packets in 25 s instead of about 5,000. The link stayed up. Sharing used 0.19% of one core in one run, and 0.25 to 0.38% in three later ones, start included. The goal is 0.5%.
 
 **Not tested:** two real computers, and whether Wi-Fi power saving delays the first packet after a pause. The listener's own load while idle was not measured.
 

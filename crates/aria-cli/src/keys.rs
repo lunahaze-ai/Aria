@@ -38,7 +38,6 @@ pub fn locate(who: &str) -> Result<Vec<SocketAddr>, Box<dyn Error>> {
     if let Ok(ip) = who.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, PORT)]);
     }
-    println!("looking for {who}");
     let found = discover::find(LOOK, |f| same_name(&f.name, who))?;
     let mut places: Vec<_> = found
         .into_iter()
@@ -111,6 +110,7 @@ pub fn pair(address: Option<&str>) -> Result<(), Box<dyn Error>> {
     let pending = match address {
         Some(a) => {
             let mut stream = Err(std::io::ErrorKind::NotFound.into());
+            println!("looking for {a}");
             for place in locate(a)? {
                 stream = TcpStream::connect_timeout(&place, Duration::from_secs(5));
                 if stream.is_ok() {

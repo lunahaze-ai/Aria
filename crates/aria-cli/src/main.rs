@@ -29,9 +29,10 @@ const USAGE: &str = "usage:
                                         and save when each packet arrived
   aria-cli replay <file>                try the playback buffer on saved arrival times
   aria-cli share <name or address> [seconds]   Windows: share ALL sound of this computer, after a yes
+  aria-cli both <name or address> [seconds] [local ip]   Windows: share as above, and listen at the same time
   aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|idle]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|both|idle]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;
@@ -69,6 +70,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             win::init_com()?;
             let secs = args.get(2).map(|s| s.parse()).transpose()?;
             share::run(args[1], secs)
+        }
+        #[cfg(windows)]
+        Some(&"both") if (2..=4).contains(&args.len()) => {
+            win::init_com()?;
+            let secs = args.get(2).map(|s| s.parse()).transpose()?;
+            share::both(args[1], secs, args.get(3).unwrap_or(&"0.0.0.0"))
         }
         #[cfg(windows)]
         Some(&"send") if (2..=4).contains(&args.len()) => {

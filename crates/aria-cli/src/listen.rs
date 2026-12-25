@@ -277,7 +277,8 @@ pub fn run(
     };
     let start = Instant::now();
     let (mut seen, mut next_report) = ([0; 3], 5.0);
-    receive(&mut server, secs, name_of, |packet| {
+    let running = || start.elapsed().as_secs_f64() < secs;
+    let got = receive(&mut server, running, name_of, |_, packet| {
         if let Some(p) = packet {
             player.push(&p);
             if let Some(file) = &mut times {
@@ -296,6 +297,9 @@ pub fn run(
     })?;
     println!("player: {}", player.report());
     player.stop();
+    if got == 0 {
+        return Err(NOTHING.into());
+    }
     Ok(())
 }
 
@@ -352,17 +356,20 @@ impl Source {
     }
 }
 
-/// Receives for `secs`. Calls `on_packet` for each packet as it arrives, and with None at least
-/// every 200 ms while nothing does.
+pub const NOTHING: &str = "no audio arrived: check pairing, the address, firewall and VPN";
+
+/// Receives while `running`. Calls `on_packet` for each packet as it arrives, and with None at
+/// least every 200 ms while nothing does. It also hears whether any computer is connected.
+/// Returns how many packets came.
 pub fn receive(
     server: &mut Server,
-    secs: f64,
+    running: impl Fn() -> bool,
     name_of: impl Fn(&PublicKey) -> String,
-    mut on_packet: impl FnMut(Option<Received>) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    let start = Instant::now();
+    mut on_packet: impl FnMut(bool, Option<Received>) -> Result<(), Box<dyn Error>>,
+) -> Result<u64, Box<dyn Error>> {
+    let mut connected = [false; CHANNELS];
     let mut sources = [const { None::<Source> }; CHANNELS];
-    while start.elapsed().as_secs_f64() < secs {
+    while running() {
         let (channel, first, at, p) = match server.receive() {
             Heard::Audio {
                 channel,
@@ -371,6 +378,7 @@ pub fn receive(
                 packet,
             } => (channel, first, at, packet),
             Heard::Joined { channel, peer } => {
+                connected[channel] = true;
                 let name = name_of(&peer);
                 println!("hearing {name} as sender {}", channel + 1);
                 let again = sources[channel].as_ref().is_some_and(|s| s.peer == peer);
@@ -380,11 +388,12 @@ pub fn receive(
                 continue;
             }
             Heard::Left { channel } => {
+                connected[channel] = false;
                 println!("sender {} left", channel + 1);
                 continue;
             }
             Heard::Nothing => {
-                on_packet(None)?;
+                on_packet(connected.contains(&true), None)?;
                 continue;
             }
         };
@@ -406,13 +415,14 @@ pub fn receive(
             (true, false) => First::New,
             (true, true) => First::Again,
         };
-        on_packet(Some(Received {
+        let received = Received {
             channel,
             first,
             block: p.position / FRAMES as u64,
             at,
             audio: &p.audio.map(|s| s as f32 / 32768.0),
-        }))?;
+        };
+        on_packet(true, Some(received))?;
     }
     for (i, s) in sources.iter().enumerate() {
         if let Some(s) = s {
@@ -422,8 +432,5 @@ pub fn receive(
     if server.refused > 0 {
         println!("listener: refused={}", server.refused);
     }
-    if sources.iter().flatten().all(|s| s.got == 0) {
-        return Err("no audio arrived: check pairing, the address, firewall and VPN".into());
-    }
-    Ok(())
+    Ok(sources.iter().flatten().map(|s| s.got).sum())
 }

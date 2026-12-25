@@ -11,11 +11,10 @@ use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Media::Audio::PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
-
-use crate::win::{self, Killed, Recorder};
+use crate::listen::Player;
+use crate::win::{self, Killed, Tap};
 
 /// A new capture's first stretch is ignored: exclude mode starts with 31 ms of silence, and
 /// ordinary loopback could still contain the tail of Aria's own playback.
@@ -26,6 +25,8 @@ const MATCH: usize = 960;
 const HISTORY: usize = 9600 * 2;
 /// Give up matching and use timestamps once this much new sound is waiting (150 ms).
 const GIVE_UP: usize = 7200 * 2;
+/// Pause before looking for an output again.
+const RETRY: Duration = Duration::from_millis(300);
 const MS: i64 = 10_000; // Windows audio timestamps count 100 ns units
 
 #[derive(Default)]
@@ -36,19 +37,49 @@ pub struct Role {
     pub may_play: AtomicBool,
 }
 
-fn open(excluding: bool) -> windows_core::Result<Recorder> {
-    Recorder::start(if excluding {
-        win::activate(
-            std::process::id(),
-            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-        )?
-    } else {
-        win::endpoint_loopback()?
-    })
+/// Plays remote sound only while capture is confirmed to leave Aria's own sound out.
+#[derive(Default)]
+pub struct Speaker {
+    pub player: Option<Player>,
+    /// Whether playback was ever disturbed.
+    pub interrupted: bool,
+}
+
+impl Speaker {
+    /// Call often. `wanted`: whether there is, or soon will be, something to hear.
+    pub fn update(&mut self, role: &Role, wanted: bool) -> Result<(), Box<dyn Error>> {
+        if wanted {
+            role.listening.store(true, SeqCst);
+        }
+        if wanted && role.may_play.load(SeqCst) {
+            if self.player.is_none() {
+                self.player = Some(Player::start()?);
+            }
+            return Ok(());
+        }
+        // Stop playing first: only then may capture go back to ordinary loopback.
+        if let Some(p) = self.player.take() {
+            println!("player: {}", p.report());
+            self.interrupted |= p.faults() != [0; 3];
+            p.stop();
+        }
+        if !wanted {
+            role.listening.store(false, SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// What `capture` tells its caller.
+pub enum Event {
+    /// `matched`: joined by the sound itself, not only by time.
+    Switched { excluding: bool, matched: bool },
+    /// Whether there is an output to capture.
+    Output(bool),
 }
 
 struct Next {
-    recorder: Recorder,
+    tap: Tap,
     excluding: bool,
     ready_at: Option<i64>,
     /// Sound since `ready_at`, with the time of its first sample.
@@ -110,32 +141,68 @@ fn find_join(delivered: &[f32], held: &[f32]) -> Option<Join> {
         .or_else(|| find_end(delivered, held).map(Join::From))
 }
 
-/// Captures for `secs`, sending interleaved stereo to `sink`. `on_switch` gets the new mode
-/// (true = exclude) and whether the join was matched by sound.
+/// Captures while `running`, sending interleaved stereo to `sink`. Follows the user to another
+/// output, and waits for one if there is none.
 pub fn capture(
     role: &Role,
-    secs: f64,
+    running: impl FnMut() -> bool,
+    sink: impl FnMut(&[f32]),
+    on_event: impl FnMut(Event),
+) -> windows_core::Result<()> {
+    let result = capture_by_role(role, running, sink, on_event);
+    role.may_play.store(false, SeqCst);
+    result
+}
+
+fn capture_by_role(
+    role: &Role,
+    mut running: impl FnMut() -> bool,
     mut sink: impl FnMut(&[f32]),
-    mut on_switch: impl FnMut(bool, bool),
+    mut on_event: impl FnMut(Event),
 ) -> windows_core::Result<()> {
     let _priority = win::AudioPriority::new()?;
     let mut excluding = false;
-    let mut current = open(excluding)?;
+    let mut current: Option<Tap> = None;
     let mut end = 0i64; // time just after the last sample passed to `sink`
     let mut delivered: Vec<f32> = Vec::new(); // the last sound passed to `sink`
     let mut skip = 0; // samples of `current` to ignore, already delivered by the old capture
     let mut next: Option<Next> = None;
-    let start = std::time::Instant::now();
-    while start.elapsed().as_secs_f64() < secs {
-        current.wait();
-        current.drain(|at, samples| {
+    let mut checked = Instant::now();
+    while running() {
+        // The user may switch to another output, or unplug this one.
+        if checked.elapsed() > Duration::from_secs(1) {
+            checked = Instant::now();
+            if current.as_ref().is_some_and(|t| !t.is_default()) {
+                current = None;
+            }
+        }
+        let Some(tap) = &mut current else {
+            // In the same mode as before, so what `may_play` promises stays true.
+            next = None;
+            skip = 0;
+            current = Tap::open(excluding).ok();
+            on_event(Event::Output(current.is_some()));
+            if current.is_none() {
+                thread::sleep(RETRY);
+            }
+            continue;
+        };
+        tap.wait();
+        let read = tap.drain(|at, samples| {
             let ignored = skip.min(samples.len());
             skip -= ignored;
             sink(&samples[ignored..]);
             end = at + duration(samples);
             delivered.extend(&samples[ignored..]);
-            delivered.drain(..delivered.len().saturating_sub(HISTORY));
-        })?;
+            // Moving what is kept takes time, so not on every read.
+            if delivered.len() > 8 * HISTORY {
+                delivered.drain(..delivered.len() - HISTORY);
+            }
+        });
+        if read.is_err() {
+            current = None; // the output has gone; find the new one
+            continue;
+        }
 
         let wanted = role.listening.load(SeqCst);
         if !wanted {
@@ -146,8 +213,13 @@ pub fn capture(
             continue;
         }
         if next.is_none() {
+            let Ok(tap) = Tap::open(wanted) else {
+                current = None; // most likely the output has just gone
+                thread::sleep(RETRY);
+                continue;
+            };
             next = Some(Next {
-                recorder: open(wanted)?,
+                tap,
                 excluding: wanted,
                 ready_at: None,
                 held: Vec::new(),
@@ -155,7 +227,7 @@ pub fn capture(
             });
         }
         let Some(n) = next.as_mut() else { continue };
-        n.recorder.drain(|at, samples| {
+        let read = n.tap.drain(|at, samples| {
             let ready = *n.ready_at.get_or_insert(at + WARM_UP);
             if at >= ready {
                 if n.held.is_empty() {
@@ -163,11 +235,16 @@ pub fn capture(
                 }
                 n.held.extend(samples);
             }
-        })?;
+        });
+        if read.is_err() {
+            next = None;
+            continue;
+        }
         if n.held.len() < MATCH * 2 {
             continue;
         }
-        let found = find_join(&delivered, &n.held);
+        let recent = &delivered[delivered.len().saturating_sub(HISTORY)..];
+        let found = find_join(recent, &n.held);
         if found.is_none() && n.held.len() < GIVE_UP {
             continue;
         }
@@ -191,10 +268,10 @@ pub fn capture(
         }
         end = new_end;
         if let Some(n) = next.take() {
-            current = n.recorder;
+            current = Some(n.tap);
             excluding = n.excluding;
             role.may_play.store(excluding, SeqCst);
-            on_switch(excluding, matched);
+            on_event(Event::Switched { excluding, matched });
         }
     }
     Ok(())
@@ -230,7 +307,7 @@ pub fn role(secs: f64) -> Outcome {
         for _ in 0..CYCLES {
             thread::sleep(Duration::from_millis(600));
             shared.listening.store(true, SeqCst);
-            let asked = std::time::Instant::now();
+            let asked = Instant::now();
             while !shared.may_play.load(SeqCst) {
                 if asked.elapsed() > Duration::from_secs(2) {
                     return Err("the switch to exclude mode never happened".into());
@@ -245,14 +322,19 @@ pub fn role(secs: f64) -> Outcome {
     let mut x: Vec<f32> = Vec::new();
     let mut switches = Vec::new();
     let recorded = std::cell::Cell::new(0);
+    let start = Instant::now();
     capture(
         &role,
-        secs,
+        || start.elapsed().as_secs_f64() < secs,
         |s| {
             x.extend(s.iter().step_by(2));
             recorded.set(x.len());
         },
-        |excluding, matched| switches.push((recorded.get(), excluding, matched)),
+        |event| {
+            if let Event::Switched { excluding, matched } = event {
+                switches.push((recorded.get(), excluding, matched));
+            }
+        },
     )?;
     listener.join().expect("listener panicked")?;
 

@@ -304,9 +304,9 @@ impl Drop for Recorder {
     }
 }
 
-/// Ordinary loopback of the default output that also runs while nothing plays.
+/// Captures what the default output plays, also while nothing plays.
 ///
-/// On its own it delivers nothing then, which the listener would take for network trouble. So
+/// Ordinary loopback delivers nothing then, which the listener would take for network trouble. So
 /// this plays silence of its own, which keeps the output running.
 pub struct Tap {
     device: String,
@@ -317,16 +317,25 @@ pub struct Tap {
 }
 
 impl Tap {
-    pub fn open() -> Result<Self> {
+    /// `excluding`: leave out everything that Aria itself plays.
+    pub fn open(excluding: bool) -> Result<Self> {
         unsafe {
             let output = default_output()?;
+            let source = if excluding {
+                activate(
+                    std::process::id(),
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                )?
+            } else {
+                output.Activate(CLSCTX_ALL, None)?
+            };
             let quiet: IAudioClient = output.Activate(CLSCTX_ALL, None)?;
             let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
             let room = 5_000_000; // 0.5 s
             quiet.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, room, 0, &format(), None)?;
             let this = Self {
                 device: id(&output)?,
-                recorder: Recorder::start(output.Activate(CLSCTX_ALL, None)?)?,
+                recorder: Recorder::start(source)?,
                 render: quiet.GetService()?,
                 size: quiet.GetBufferSize()?,
                 quiet,
@@ -349,11 +358,14 @@ impl Tap {
         Ok(())
     }
 
-    /// Waits for sound and passes it on. Fails once the output is gone.
-    pub fn read(&mut self, mut sink: impl FnMut(&[f32])) -> Result<()> {
+    pub fn wait(&self) {
         self.recorder.wait();
+    }
+
+    /// Like `Recorder::drain`. Fails once the output is gone.
+    pub fn drain(&mut self, sink: impl FnMut(i64, &[f32])) -> Result<()> {
         self.refill()?;
-        self.recorder.drain(|_, samples| sink(samples))
+        self.recorder.drain(sink)
     }
 
     /// Whether this is still the output that Windows plays to.
