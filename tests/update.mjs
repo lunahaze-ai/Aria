@@ -148,6 +148,7 @@ try {
 for (const what of ["identity", "paired"]) {
   spawnSync(`cmdkey /delete:"${what}.Aria (test update)"`, { shell: true });
 }
+spawnSync("reg", ["delete", "HKCU\\Software\\Classes\\AppUserModelId\\io.github.lunahaze-ai.aria.test", "/f"]);
 rmSync(data, { recursive: true, force: true });
 rmSync(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 verdict();

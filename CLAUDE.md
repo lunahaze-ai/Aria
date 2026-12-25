@@ -13,7 +13,7 @@ cargo test                                               # includes 8 simulated 
 cargo build --release                                          # standalone target/release/aria-cli.exe
 npm ci --prefix app                                      # once, for the app; needs Node
 cargo build --release -p aria                            # the tray app, target/release/aria.exe
-node tests/window.mjs                                    # clicks through the app, about 45 s; your own Aria may keep running
+node tests/window.mjs                                    # clicks through the app, about 60 s; your own Aria may keep running. Clicks the notification only from a normal terminal
 node tests/update.mjs                                    # updates a copy of the app from a local server, about 40 s; its first lines say what to build
 cargo test -p aria-update -- --ignored                   # reads from the real GitHub
 node app/icons/draw.mjs                                  # redraws all icons from app/icons/mark.svg; needs Edge
@@ -80,6 +80,7 @@ Never release a build with the feature `test-updates`.
 ## Conventions
 
 - Between two computers sound goes one way; the newest listener wins. The popover shows nothing the user can see already, and never moves or asks without need.
+- The only notification is a request to listen while the popover is closed, once per request.
 - Updates install only on the user's click. Nothing is installed whose SHA-256 differs from the one GitHub gives for the release.
 
 - `crates/aria-core` makes no OS calls, so everything in it can be simulated.

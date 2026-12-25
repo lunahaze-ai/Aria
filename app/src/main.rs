@@ -5,6 +5,7 @@
 #[global_allocator]
 static GUARD: aria_engine::Guard = aria_engine::Guard;
 
+mod notice;
 mod startup;
 mod tray;
 mod update;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use aria_engine::engine::{Engine, Options, View};
 use aria_update::{Update, Updater};
+use notice::Notices;
 use serde::Serialize;
 use startup::Startup;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
@@ -158,6 +160,7 @@ fn quit(app: AppHandle) {
 fn stop(app: &AppHandle) {
     let aria = app.state::<Aria>();
     aria.quitting.store(true, SeqCst);
+    lock(&app.state::<Mutex<Notices>>()).clear();
     let engine = lock(&aria.engine).take();
     drop(engine);
 }
@@ -177,6 +180,7 @@ fn watch(app: &AppHandle) {
             app.state::<Startup>().useful();
         }
         let open = tray::is_open(app);
+        lock(&app.state::<Mutex<Notices>>()).update(app, &now.view, open);
         if !open {
             last = None;
         } else if last.as_ref() != Some(&now) {
@@ -214,6 +218,7 @@ fn main() {
         .setup(|app| {
             app.manage(update::start(app.handle())?);
             app.manage(Startup::new(app.handle())?);
+            app.manage(Mutex::new(Notices::new(app.handle())));
             tray::create(app)?;
             WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::App("index.html".into()))
                 .title("Aria")

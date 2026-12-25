@@ -234,6 +234,17 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-25: One notification, for a request to listen
+
+**Decision, by the user:** Windows shows a notification when a computer asks to listen while the popover is closed. Aria sends no other notification.
+
+- **Once per request:** a waiting computer asks every 5 s, and again after "Not now" has ended. It counts as a new request only after 10 minutes without asking. Allowed and blocked computers never cause one.
+- **It allows nothing itself.** Clicking it opens the popover, which says what Allow means. It goes away when the popover opens, the request ends or Aria quits.
+- **Silent,** because its sound would be heard in the headphones of whoever listens to this computer. Windows' "Do not disturb" applies; the dot on the tray icon stays.
+- **How:** Windows' own toast API, with Aria's name and icon registered under `HKCU\Software\Classes\AppUserModelId`, as Microsoft describes for apps without an installer. There is no COM activator, so clicking works only while Aria runs. Names from other computers are set as text, never read as XML.
+
+**Evidence:** `tests/window.mjs` found exactly one notification and clicked it on Windows 11, which opened the popover. Between two computers it has not been tried. Started by a packaged app, Aria's notice is kept but not drawn, because Windows cannot see that app's private registry.
+
 ## 2026-12-25: Start with Windows
 
 **Decision, by the user:** Aria can start with Windows. As the brief asks, it is switched on once, after the first computer has been added, and the popover says so with the switch beside it.
@@ -244,7 +255,7 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - **Quiet:** Windows starts `aria.exe --quiet`, which opens nothing. Starting by hand and the first start after an update still open the popover.
 - **Moved file:** if the listed file no longer exists, the next start by hand corrects the path.
 
-**Evidence:** `tests/window.mjs` covers this with a list of its own that Windows does not read. A real sign-in has not been tried. The switch in Windows' settings relies on `StartupApproved`, which Microsoft does not document.
+**Evidence:** `tests/window.mjs` covers this with a list of its own that Windows does not read. On 2026-12-25 the user reported that Aria started again after a real restart of Windows. The switch in Windows' settings relies on `StartupApproved`, which Microsoft does not document.
 
 ## 2026-12-25: No release key
 
@@ -255,6 +266,8 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - **What it does not:** anyone who can publish on the GitHub repository can install a program on every computer that runs Aria, after its user clicks "Update". The user was told this and chose it. Two-factor sign-in on the GitHub accounts that can publish is now the protection.
 - **Limits:** GitHub answers 60 such questions an hour for each internet address without signing in. Behind a shared VPN address a check can fail; Aria then tries again after an hour.
 - **Going from 0.1.0:** it accepts only signed releases, so 0.1.1 has to be copied by hand once.
+
+**Evidence:** on 2026-12-25 the user reported that both computers updated themselves from 0.1.1 to 0.1.2, from the real GitHub release.
 
 ## 2026-12-24: Updates from GitHub releases
 

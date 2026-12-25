@@ -82,6 +82,7 @@ rmSync(work, { recursive: true, force: true, maxRetries: 10 });
 const png = JSON.parse(dom.match(/>PNG(\{.*?\})END</s)[1]);
 
 for (const n of TRAY) writeFileSync(join(here, `tray-${n}.png`), Buffer.from(png[`tray-${n}`], "base64"));
+writeFileSync(join(here, "notice.png"), Buffer.from(png["app-128"], "base64"));
 const images = APP.map((n) => Buffer.from(png[`app-${n}`], "base64"));
 const table = Buffer.alloc(6 + 16 * APP.length);
 table.writeUInt16LE(1, 2);

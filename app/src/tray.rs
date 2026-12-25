@@ -156,6 +156,15 @@ fn place(
     ([x, y], tall)
 }
 
+fn wants(name: &str) -> String {
+    format!("{name} wants to listen to this computer")
+}
+
+/// The notification about a request: title and text.
+pub fn request(name: &str) -> [String; 2] {
+    [wants(name), "Open Aria to allow it, or not.".into()]
+}
+
 /// Shows the state in the icon, and in words when pointing at it.
 pub fn update(app: &AppHandle, view: &View) {
     let heard: Vec<&str> = view
@@ -166,7 +175,7 @@ pub fn update(app: &AppHandle, view: &View) {
         .collect();
     let mut words = vec!["Aria".to_string()];
     if let Some(who) = view.asking.first() {
-        words.push(format!("{} wants to listen to this computer", who.name));
+        words.push(wants(&who.name));
     }
     let compare = view.pairing.as_ref();
     let compare = compare.filter(|p| p.stage == Stage::Compare);

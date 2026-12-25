@@ -32,6 +32,12 @@ const visible = async (pid = app.pid) => {
   const ask = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests/popover.ps1", String(pid)];
   return spawnSync("powershell", ask, { encoding: "utf8" }).stdout.trim();
 };
+const ID = "io.github.lunahaze-ai.aria.test";
+const notices = (...more) => {
+  const ask = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests/notice.ps1", ID, ...more];
+  return spawnSync("powershell", ask, { encoding: "utf8" }).stdout.trim();
+};
+notices("-Clear"); // from a test that was cut off
 const env = {
   ...process.env,
   ARIA_PROFILE: "test listener",
@@ -115,11 +121,26 @@ try {
   await click("Listen to test sender 2");
   await until("and is quiet again when switched off", shows("Asleep", false));
 
+  await page.run(`window.__TAURI__.core.invoke("hide")`);
+  await until("closed again", async () => (await visible()) === "hidden" || visible());
+  cli.stdin.write("ask\n");
+  const notice = "test sender 1 wants to listen to this computer|Open Aria to allow it, or not.";
+  await until("while closed, a request is one notification", async () => notices() === notice || notices());
+  check("and opens nothing by itself", (await visible()) === "hidden", await visible());
+  const clicked = notices("-Click"); // it stays on the screen for 5 s
+  if (clicked.endsWith("clicked")) {
+    await until("clicking it opens the popover", async () => (await visible()) === "visible" || visible());
+  } else {
+    console.log(`skip clicking the notification: ${clicked}`); // Windows' "Do not disturb" hides it
+    await start();
+  }
+  await until("which takes the notification away", async () => notices() === "" || notices());
   cli.stdin.write("ask\n");
   await until("a request appears", shows("Let test sender 1 listen to this computer?"));
   await until("and says that the sound changes direction", shows("You stop listening to test sender 1."));
   check("nothing is shared before Allow", !said.includes("hearing the app"), said);
   await picture("3-asked");
+  check("with the popover open there is no notification", notices() === "", notices());
   await click("Not now");
   await until("not now removes it", shows("Let test sender 1", false));
   cli.stdin.write("ask\n");
@@ -351,6 +372,7 @@ try {
 rmSync(temp, { recursive: true, force: true });
 registry("delete", LIST, "/f");
 rmSync(known, { force: true });
+registry("delete", `HKCU\\Software\\Classes\\AppUserModelId\\${ID}`, "/f");
 const keys = spawnSync("cmdkey", ["/list"], { encoding: "utf8" }).stdout;
 check("no test keys are left", !/test (listener|sender)/.test(keys));
 verdict();
