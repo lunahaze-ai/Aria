@@ -31,7 +31,7 @@ const USAGE: &str = "usage:
   aria-cli share <name or address> [seconds]   Windows: share ALL sound of this computer, after a yes
   aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|idle]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;

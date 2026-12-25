@@ -137,7 +137,6 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Still open**
 - The 83 ms delay is above the 60 ms goal. Only about 20 ms of it is this buffer. Next suspects: exclude mode's extra 20 ms and the output device's 22 ms buffer.
-- Once senders stop sending during silence, the buffer must index packets by `position`, not `seq`. Otherwise a pause under 0.5 s looks like jitter and adds delay.
 - Phase 1's gate also needs a one-hour real run.
 
 ## 2026-12-24: Mixer and limiter
@@ -227,13 +226,36 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - `share <name>` sends everything the computer plays. It first names the other computer and says what is included. Anything but a clear yes sends nothing, and capture does not even start.
 - While it runs, one line in the window says "SHARING ALL SOUND", with the time, the sound level and how to stop. A separate thread draws it, so a paused window cannot hold up the sound.
 - `send` stays as the test-tone command.
-- Ordinary loopback delivers nothing while the PC is silent, which the listener would take for network trouble. So `share` plays digital silence itself, which keeps the capture running. Sending that silence costs bandwidth until silence suppression exists.
+- Ordinary loopback delivers nothing while the PC is silent, which the listener would take for network trouble. So `share` plays digital silence itself, which keeps the capture running.
 - It follows the default output within about a second, and waits if there is none.
 - `share` refuses to run while `listen` runs on the same computer, and the other way round. In two separate programs the received sound would be sent back out. Doing both at once needs the role switching to be used inside one program.
 
 **Evidence on one PC, over 127.0.0.1:** `stream-suite share`. Answering no sent 0 samples. After a yes, 6.0 s arrived with 0 packets lost, and known noise from another app matched the source throughout. No packet came before the answer.
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
+
+## 2026-12-24: Nothing is sent while nothing plays
+
+**Choice**
+- After 500 ms of digital silence the sender stops sending audio. The first 5 ms block with any sound is sent at once. The connection's own signal, every second, shows that it is still there.
+- Each packet carries its place in the sender's time, and the listener now orders sound by that. So a pause is not mistaken for late packets.
+- When the listener has played 400 ms of digital silence, missing packets mean a pause. The next sound then starts with the delay already learned, without a fade-in and without skipping ahead. Excess delay is removed in a later silence.
+- Sound that is only very quiet, such as hiss, is still sent.
+
+**Evidence**
+- Simulated: pauses from 0.505 to 40 s, with and without earlier Wi-Fi trouble. No extra faults, no added delay, and the first quarter of a millisecond after each pause was always heard. The test failed as it should when each of the three fixes was taken out.
+- Real sound on one PC (`stream-suite share`): the start of the noise after 2 s of silence arrived complete.
+- `stream-suite idle`: 100 packets in 25 s instead of about 5,000. The link stayed up. Sharing used 0.19% of one core, start included; the goal is 0.5%.
+
+**Not tested:** two real computers, and whether Wi-Fi power saving delays the first packet after a pause. The listener's own load while idle was not measured.
+
+## Open: programs that hang or fail with the VPN connected
+
+Seen while testing on this PC with Astrill connected. The code in `aria-net` had not changed.
+- Three test programs hung while exiting; two of them were seen to have passed all their tests first. In the one examined, only the main thread was left, no connection was open, and Astrill's `ASProxy64.dll` was loaded. Windows would not end it. The VPN is suspected, not confirmed. `aria-cli` was not seen to do this.
+- Three tests in `tests/attacks.rs` failed once, together, beside a heavy simulation. Their messages were not kept. They passed in all eight runs seen to finish after that, three of them beside the simulation. Unexplained.
+
+**To do:** repeat with Astrill closed, and check that the tray app always quits.
 
 ## 2026-12-24: The delay limit is 200 ms
 

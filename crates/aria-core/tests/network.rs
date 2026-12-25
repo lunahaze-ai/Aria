@@ -38,8 +38,12 @@ struct Net {
     slower: Option<(f64, f64)>,
     /// The sender has nothing to send during these spans (s).
     pauses: Vec<(f64, f64)>,
-    /// Digital silence (s) that is still sent.
+    /// Digital silence (s). Unless `saving`, all of it is sent.
     silence: Vec<(f64, f64)>,
+    /// Send only the first 0.5 s of each silence, like the real sender.
+    saving: bool,
+    /// Make the first quarter of a millisecond after each silence louder than anything else.
+    marks: bool,
     seed: u64,
 }
 
@@ -57,6 +61,8 @@ impl Default for Net {
             slower: None,
             pauses: vec![],
             silence: vec![],
+            saving: false,
+            marks: false,
             seed: 0x1234_5678_9ABC,
         }
     }
@@ -69,6 +75,8 @@ struct Outcome {
     /// Largest jump between neighbouring samples. The 440 Hz test tone alone reaches 0.029.
     steepest: f32,
     silent_ms: f64,
+    /// How many `marks` came out.
+    marks: u32,
 }
 
 fn inside(spans: &[(f64, f64)], t: f64) -> Option<f64> {
@@ -93,8 +101,10 @@ fn run(net: &Net) -> Outcome {
         log: vec![],
         steepest: 0.0,
         silent_ms: 0.0,
+        marks: 0,
     };
     let mut stall = 0;
+    let mut since_mark = 48_000;
     let pulls = (net.secs * 100.0) as u64;
     for pull in 0..pulls {
         let now = pull as f64 / 100.0;
@@ -108,6 +118,12 @@ fn run(net: &Net) -> Outcome {
                 let index = captured;
                 captured += 1;
                 if inside(&net.pauses, sent).is_some() {
+                    continue;
+                }
+                let time = index as f64 * 0.005;
+                let since = net.silence.iter().find(|s| time >= s.0 && time < s.1);
+                if net.saving && since.is_some_and(|s| time >= s.0 + 0.5) {
+                    seq += 1;
                     continue;
                 }
                 let this = seq;
@@ -147,12 +163,24 @@ fn run(net: &Net) -> Outcome {
                     audio[i * 2 + 1] = s;
                 }
             }
+            let begins = |s: &(f64, f64)| (0.0..0.005).contains(&(index as f64 * 0.005 - s.1));
+            if net.marks && net.silence.iter().any(begins) {
+                audio[..24].fill(0.95);
+            }
             real_time(|| buffer.push(seq, &audio, at));
         }
         real_time(|| buffer.pull(&mut out, now_us));
         for s in out.iter().step_by(2) {
             result.steepest = result.steepest.max((s - previous).abs());
             previous = *s;
+        }
+        for s in out.iter().step_by(2) {
+            // Several samples in a row belong to one mark.
+            if s.abs() > 0.7 && since_mark > 480 {
+                result.marks += 1;
+                since_mark = 0;
+            }
+            since_mark += 1;
         }
         if out.iter().all(|s| *s == 0.0) {
             result.silent_ms += 10.0;
@@ -439,6 +467,49 @@ fn a_network_that_becomes_slower_for_good_is_accepted() {
         // about ten minutes.
         assert!(delay_range(&o, 680.0).1 < 40.0);
     }
+}
+
+/// The sender stops during silence. The listener must not take that for network trouble, and
+/// must play the first sound afterwards in full.
+#[test]
+fn pauses_in_sending_go_unnoticed() {
+    let pauses = [0.505, 0.51, 0.55, 0.6, 0.7, 0.8, 1.0, 1.7, 3.0, 12.0, 40.0];
+    std::thread::scope(|s| {
+        for pause in pauses {
+            s.spawn(move || {
+                pause_goes_unnoticed(pause, 0.0);
+                pause_goes_unnoticed(pause, 0.12);
+            });
+        }
+    });
+}
+
+fn pause_goes_unnoticed(pause: f64, stall: f64) {
+    let starts = (0..5).map(|i| 29.9975 + i as f64 * (pause + 7.0));
+    let silence: Vec<_> = starts.map(|s| (s, s + pause)).collect();
+    // Ends early in the last one, so four sounds follow a silence.
+    let secs = silence[4].0 + 0.5;
+    // With and without a delay raised by earlier trouble.
+    let net = Net {
+        secs,
+        silence,
+        saving: true,
+        marks: true,
+        stalls: vec![(10.0, 10.0 + stall), (21.0, 21.0 + stall)],
+        skew_ppm: 100.0,
+        jitter_ms: 6.0,
+        ..Net::default()
+    };
+    let o = run(&net);
+    let kept = run(&Net {
+        saving: false,
+        ..net.clone()
+    });
+    let what = format!("stall {stall} pause {pause}: {:?}", o.stats);
+    let faults = |s: &Stats| (s.underruns, s.concealed, s.skips);
+    assert_eq!(faults(&o.stats), faults(&kept.stats), "{what}");
+    assert!(o.stats.target_ms < kept.stats.target_ms + 5.0, "{what}");
+    assert_eq!((o.marks, kept.marks), (4, 4), "a start was cut off; {what}");
 }
 
 /// Wi-Fi as seen between two real computers: usually even, but now and then it holds everything

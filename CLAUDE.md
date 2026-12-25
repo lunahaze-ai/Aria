@@ -19,6 +19,7 @@ cargo run --release -p aria-cli -- stream-suite churn    # capture gaps when oth
 cargo run --release -p aria-cli -- stream-suite settled  # delay once the buffer has settled, about 1 min
 cargo run --release -p aria-cli -- stream-suite mix      # two senders at once, about 12 s
 cargo run --release -p aria-cli -- stream-suite share    # sharing all sound, within this PC; keep other apps silent
+cargo run --release -p aria-cli -- stream-suite idle     # sharing silence: packets and processor load, 25 s
 cargo run --release -p aria-cli -- switch-suite          # switching capture mode by role, about 10 s
 ```
 

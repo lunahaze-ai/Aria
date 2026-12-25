@@ -73,7 +73,7 @@ pub enum First {
 struct Arrived {
     channel: usize,
     first: First,
-    seq: u64,
+    block: u64,
     at: i64,
     audio: [f32; SAMPLES],
 }
@@ -113,7 +113,7 @@ impl Player {
                             First::Again => mixer.reopen(p.channel),
                             First::No => {}
                         }
-                        mixer.push(p.channel, p.seq, &p.audio, p.at);
+                        mixer.push(p.channel, p.block, &p.audio, p.at);
                     }
                     let silent = mixer.is_silent();
                     mixer.pull(out, epoch.elapsed().as_micros() as i64);
@@ -146,7 +146,7 @@ impl Player {
         let _ = self.tx.push(Arrived {
             channel: p.channel,
             first: p.first,
-            seq: p.seq,
+            block: p.block,
             at,
             audio: *p.audio,
         });
@@ -283,7 +283,7 @@ pub fn run(
             if let Some(file) = &mut times {
                 // Only when packets came, nothing about who sent them or what they held.
                 let at = p.at.saturating_duration_since(start).as_micros();
-                writeln!(file, "{} {} {} {at}", p.channel, p.first as u8, p.seq)?;
+                writeln!(file, "{} {} {} {at}", p.channel, p.first as u8, p.block)?;
             }
         }
         let now = start.elapsed().as_secs_f64();
@@ -303,7 +303,8 @@ pub struct Received<'a> {
     /// Which sender, below `CHANNELS`.
     pub channel: usize,
     pub first: First,
-    pub seq: u64,
+    /// Place in the sender's time, in 5 ms blocks, counting silence that was not sent.
+    pub block: u64,
     pub at: Instant,
     pub audio: &'a [f32; SAMPLES],
 }
@@ -408,7 +409,7 @@ pub fn receive(
         on_packet(Some(Received {
             channel,
             first,
-            seq: p.seq,
+            block: p.position / FRAMES as u64,
             at,
             audio: &p.audio.map(|s| s as f32 / 32768.0),
         }))?;

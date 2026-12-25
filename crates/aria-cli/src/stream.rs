@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aria_core::{FRAMES, SAMPLES};
+use aria_core::{FRAMES, SAMPLES, SILENT_BLOCKS};
 use aria_net::connection::Identity;
 use aria_net::link::{Heard, Server, Status, Transmitter};
 use aria_platform::store::{Paired, Store};
@@ -30,7 +30,11 @@ pub struct Sender {
     pub link: Transmitter,
     audio: [i16; SAMPLES],
     fill: usize,
-    packets: u64,
+    /// 5 ms blocks so far, sent or not.
+    blocks: u64,
+    /// Silent ones in a row, and how many were not sent because of that.
+    quiet: u32,
+    spared: u64,
     failed: u64,
     last: Option<Instant>,
     longest: Duration,
@@ -42,7 +46,9 @@ impl Sender {
             link,
             audio: [0; SAMPLES],
             fill: 0,
-            packets: 0,
+            blocks: 0,
+            quiet: 0,
+            spared: 0,
             failed: 0,
             last: None,
             longest: Duration::ZERO,
@@ -58,10 +64,15 @@ impl Sender {
             self.audio[self.fill] = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
             self.fill += 1;
             if self.fill == SAMPLES {
-                if !self.link.send(self.packets * FRAMES as u64, &self.audio) {
+                let silent = self.audio.iter().all(|s| *s == 0);
+                self.quiet = if silent { self.quiet + 1 } else { 0 };
+                if self.quiet > SILENT_BLOCKS {
+                    self.quiet = SILENT_BLOCKS + 1;
+                    self.spared += 1;
+                } else if !self.link.send(self.blocks * FRAMES as u64, &self.audio) {
                     self.failed += 1;
                 }
-                self.packets += 1;
+                self.blocks += 1;
                 self.fill = 0;
             }
         }
@@ -69,8 +80,9 @@ impl Sender {
 
     pub fn report(&self) {
         println!(
-            "sender: packets={} not sent={} longest pause={:.1} ms",
-            self.packets,
+            "sender: packets={} silent, spared={} not sent={} longest pause={:.1} ms",
+            self.blocks - self.spared,
+            self.spared,
             self.failed,
             self.longest.as_secs_f64() * 1e3
         );
@@ -156,7 +168,7 @@ pub fn loop_role(secs: f64, toggle: bool) -> Outcome {
         secs,
         |samples| {
             sender.push(samples);
-            sent.set(sender.packets);
+            sent.set(sender.blocks);
         },
         |excluding, _| switches.push((sent.get() as f64 * 0.005, excluding)),
     )?;
@@ -344,7 +356,7 @@ impl Drop for TestKeys {
     }
 }
 
-/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix" or "share".
+/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix", "share" or "idle".
 pub fn suite(only: Option<&str>) -> Outcome {
     let wanted = |name| only.is_none_or(|o| o == name);
     if wanted("tone") {
@@ -373,6 +385,9 @@ pub fn suite(only: Option<&str>) -> Outcome {
     }
     if wanted("share") {
         share_test()?;
+    }
+    if only == Some("idle") {
+        idle_test()?;
     }
     Ok(())
 }
@@ -667,8 +682,41 @@ fn mix_test() -> Outcome {
 }
 
 /// Measures the delay over the last 8.5 s of `secs`.
+/// Shares while nothing plays, for longer than a silent link would be given up.
+fn idle_test() -> Outcome {
+    const SECS: f64 = 25.0;
+    println!("[8] share: {SECS} s with nothing playing (keep other apps silent)");
+    let keys = TestKeys::new()?;
+    let sender = *keys.0[1].identity()?.public();
+    let here = std::net::Ipv4Addr::LOCALHOST.into();
+    let identity = Arc::new(keys.0[0].identity()?);
+    let mut server = Server::open(here, crate::PORT, identity, move |k| *k == sender)?;
+    let mut share = win::me(&["share", "127.0.0.1", &SECS.to_string()])
+        .env(PROFILE, TEST_KEYS[1])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    writeln!(share.stdin.take().ok_or("no input")?, "yes")?;
+    let mut share = Killed(share);
+    let (mut packets, mut left_at) = (0, None);
+    let start = Instant::now();
+    while share.0.try_wait()?.is_none() {
+        match server.receive() {
+            Heard::Audio { .. } => packets += 1,
+            Heard::Left { .. } => left_at = left_at.or(Some(start.elapsed().as_secs_f64())),
+            _ => {}
+        }
+    }
+    let ok = share.0.wait()?.success();
+    let load = win::cpu_secs(&share.0)? / SECS * 100.0;
+    println!("{packets} packets, processor load {load:.2}% of one core, start included");
+    let stayed = left_at.is_none_or(|t| t > SECS - 1.0);
+    let pass = ok && stayed && packets <= 110;
+    println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
 fn share_test() -> Outcome {
-    println!("[7] share: nothing without a yes, then all sound exactly, silence included");
+    println!("[7] share: nothing without a yes, then all sound exactly, but no long silence");
     println!("    (sound from your other apps makes this test fail)");
     let keys = TestKeys::new()?;
     let sender = *keys.0[1].identity()?.public();
@@ -684,7 +732,8 @@ fn share_test() -> Outcome {
         let mut stdin = child.stdin.take().ok_or("no input")?;
         let mut child = Killed(child);
         let start = Instant::now();
-        let (mut before, mut heard, mut answered) = (0, Vec::new(), false);
+        let (mut before, mut heard, mut answered) = (0, Vec::<f32>::new(), false);
+        let mut packets = 0;
         let (mut source, mut next, mut lost) = (None, 0, 0);
         while start.elapsed().as_secs_f64() < secs + 2.0 {
             if !answered && start.elapsed().as_secs_f64() > 1.0 {
@@ -698,21 +747,24 @@ fn share_test() -> Outcome {
                 before += !answered as usize;
                 lost += packet.seq.saturating_sub(next);
                 next = packet.seq + 1;
+                packets += 1;
+                // Leaves silence where nothing was sent.
+                heard.resize(packet.position as usize, 0.0);
                 heard.extend(packet.audio.iter().step_by(2).map(|s| *s as f32 / 32768.0));
             }
         }
         let ok = child.0.wait()?.success();
-        Ok((before, heard, lost, ok))
+        Ok((before, heard, lost, packets, ok))
     };
-    let (_, refused, _, ok) = share("no", 1.0, false)?;
+    let (_, refused, _, _, ok) = share("no", 1.0, false)?;
     println!("answered no: {} samples sent", refused.len());
     let mut pass = ok && refused.is_empty();
-    let (before, x, lost, ok) = share("yes", 6.0, true)?;
+    let (before, x, lost, packets, ok) = share("yes", 6.0, true)?;
     let secs = x.len() as f64 / 48_000.0;
     let begin = x.iter().position(|s| *s != 0.0).unwrap_or(0);
     let end = x.iter().rposition(|s| *s != 0.0).unwrap_or(0);
     println!(
-        "answered yes: {before} packets before the answer, {secs:.1} s received, {lost} lost, \
+        "answered yes: {before} packets before the answer, {secs:.1} s received in {packets} packets, {lost} lost, \
          noise from {:.1} to {:.1} s",
         begin as f64 / 48_000.0,
         end as f64 / 48_000.0
@@ -721,7 +773,15 @@ fn share_test() -> Outcome {
     for f in &faults {
         println!("  fault {f}");
     }
-    pass &= ok && before == 0 && lost == 0 && secs > 5.5 && faults.is_empty();
+    // The noise starts at full strength, so a late start would show.
+    let whole = (0..240).all(|i| (x[begin + i] - win::noise(i as u64)).abs() < 1e-4);
+    println!(
+        "start of the noise after silence: {}",
+        if whole { "complete" } else { "CUT" }
+    );
+    // 3 s of noise, and 0.5 s of silence before and after it.
+    pass &= ok && before == 0 && lost == 0 && faults.is_empty() && whole;
+    pass &= (780..=840).contains(&packets);
     pass &= end - begin > 48_000 * 5 / 2;
     println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
     Ok(())

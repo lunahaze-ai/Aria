@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{
@@ -20,7 +20,7 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetProcessTimes,
     WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
@@ -493,6 +493,17 @@ impl Drop for Killed {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Processor time a program has used, also after it ended.
+pub fn cpu_secs(child: &Child) -> Result<f64> {
+    use std::os::windows::io::AsRawHandle;
+    let mut t = [FILETIME::default(); 4];
+    let [created, ended, system, user] = &mut t;
+    unsafe { GetProcessTimes(HANDLE(child.as_raw_handle()), created, ended, system, user)? };
+    let secs =
+        |t: &FILETIME| (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) as f64 * 1e-7;
+    Ok(secs(&t[2]) + secs(&t[3]))
 }
 
 pub fn me(args: &[&str]) -> Command {

@@ -9,7 +9,7 @@ use rubato::{
 };
 
 use crate::timing::{Arrivals, MAX_MS, Speed};
-use crate::{Block, FRAMES, SAMPLES};
+use crate::{Block, FRAMES, SAMPLES, SILENT_BLOCKS};
 
 const SLOTS: u64 = 256; // 1.28 s of packets
 const FADE_BLOCKS: u32 = 4; // a gap fades to silence within 20 ms
@@ -23,6 +23,11 @@ const READY_MS: f64 = 30.0;
 /// If that takes this long although packets arrive, the network has become slower for good.
 const SLOWER_BLOCKS: u32 = 40; // 0.2 s
 const ARRIVING_US: i64 = 25_000;
+/// After this much digital silence, missing packets mean that the sender has paused. A little
+/// less than it sends, in case one of them is lost.
+const PAUSED: usize = (SILENT_BLOCKS as usize - 20) * FRAMES;
+/// Far beyond any real stream, and small enough that no sum here can overflow.
+const LAST_BLOCK: u64 = 1 << 40;
 /// Resampling filter length. It delays the sound by half of this, 1.3 ms.
 const FILTER: usize = 128;
 /// After a gap the filter still holds old sound; wait for it to pass, then blend.
@@ -73,8 +78,9 @@ pub struct JitterBuffer {
     input: Vec<f32>,
     /// The last block played, used to cover gaps.
     last: Block,
-    waited: u32, // blocks since playback ran out, while packets arrived
-    gap: u32,    // blocks covered so far in this gap
+    quiet: usize, // frames of digital silence just played
+    waited: u32,  // blocks since playback ran out, while packets arrived
+    gap: u32,     // blocks covered so far in this gap
     ready: Block,
     unread: usize, // samples of `ready` not handed out yet
     stats: Stats,
@@ -111,6 +117,7 @@ impl JitterBuffer {
             resampler,
             input,
             last: [0.0; SAMPLES],
+            quiet: 0,
             waited: 0,
             gap: FADE_BLOCKS,
             ready: [0.0; SAMPLES],
@@ -130,6 +137,7 @@ impl JitterBuffer {
     /// network and clock. Does not allocate.
     pub fn rejoin(&mut self) {
         self.state = State::Idle;
+        self.quiet = 0;
         self.arrivals.restart();
         self.speed.settle();
         self.resampler.reset();
@@ -147,8 +155,12 @@ impl JitterBuffer {
         self.stats
     }
 
-    /// Adds a received packet. `now` is its arrival time in microseconds.
+    /// Adds a received packet. `seq` is its place in the sender's time in blocks, counting any
+    /// silence that was not sent. `now` is its arrival time in microseconds.
     pub fn push(&mut self, seq: u64, audio: &Block, now: i64) {
+        if seq > LAST_BLOCK {
+            return;
+        }
         self.stats.packets += 1;
         let start = seq * FRAMES as u64;
         let jumped = start >= self.position + (SLOTS - 1) * FRAMES as u64;
@@ -240,8 +252,12 @@ impl JitterBuffer {
             State::Starting | State::Waiting => {
                 self.state = State::Playing;
                 self.speed.settle();
-                // Nothing is playing, so any excess delay can go at once.
-                if delay > target + 5.0 {
+                if self.paused() {
+                    // Play the first sound in full: no blending from what came before, which
+                    // was silence, and no skipping. Excess delay goes in a later silence.
+                    self.gap = 0;
+                } else if delay > target + 5.0 {
+                    // Nothing is playing, so any excess delay can go at once.
                     self.skip(delay - target);
                     delay = target;
                 }
@@ -261,11 +277,18 @@ impl JitterBuffer {
             && self.input_is_silent(2 * FRAMES)
         {
             self.position += FRAMES as u64;
+            self.quiet += FRAMES;
             self.speed.settle();
             self.stats.trimmed += 1;
             frames = self.resampler.input_frames_next();
         }
         if !self.read(frames) {
+            let left = self.end.saturating_sub(self.position) as usize;
+            if left < frames && self.paused() && self.read(left) && self.input_is_silent(left) {
+                // The next packet starts afresh, however long the pause lasts.
+                self.state = State::Idle;
+                return self.cover_gap();
+            }
             if self.position + frames as u64 > self.end {
                 // Nothing newer either: wait, which also builds up more delay.
                 self.stats.underruns += 1;
@@ -281,6 +304,11 @@ impl JitterBuffer {
             return self.cover_gap();
         }
         self.position += frames as u64;
+        self.quiet = if self.input_is_silent(frames) {
+            self.quiet + frames
+        } else {
+            0
+        };
         let mut fresh = [0.0; SAMPLES];
         let done = InterleavedSlice::new(&self.input[..], 2, frames)
             .ok()
@@ -324,22 +352,31 @@ impl JitterBuffer {
         self.speed.settle();
     }
 
-    /// Copies the next `frames` frames into `input`; false if any packet is missing.
+    fn paused(&self) -> bool {
+        self.quiet >= PAUSED
+    }
+
+    /// Copies the next `frames` frames into `input`; false if any packet is missing. During a
+    /// pause, what was not sent is silence.
     fn read(&mut self, frames: usize) -> bool {
         if self.input.len() < frames * 2 {
             return false;
         }
+        let paused = self.paused();
         let mut done = 0;
         while done < frames {
             let at = self.position + done as u64;
             let (seq, offset) = (at / FRAMES as u64, (at % FRAMES as u64) as usize);
             let slot = &self.slots[(seq % SLOTS) as usize];
-            if slot.0 != Some(seq) {
+            let n = (FRAMES - offset).min(frames - done);
+            let to = &mut self.input[done * 2..(done + n) * 2];
+            if slot.0 == Some(seq) {
+                to.copy_from_slice(&slot.1[offset * 2..(offset + n) * 2]);
+            } else if paused && at < self.end {
+                to.fill(0.0);
+            } else {
                 return false;
             }
-            let n = (FRAMES - offset).min(frames - done);
-            self.input[done * 2..(done + n) * 2]
-                .copy_from_slice(&slot.1[offset * 2..(offset + n) * 2]);
             done += n;
         }
         true
