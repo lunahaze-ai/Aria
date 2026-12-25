@@ -1,0 +1,122 @@
+:root {
+  color-scheme: light dark;
+  --text: #1b1b1b;
+  --quiet: #5d5d5d;
+  --back: #f9f9f9;
+  --card: #ffffff;
+  --edge: #d8d8d8;
+  --control: #8a8a8a;
+  --hover: #0000000f;
+  font: 0.875rem/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--back);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #ffffff;
+    --quiet: #c5c5c5;
+    --back: #2c2c2c;
+    --card: #373737;
+    --edge: #4a4a4a;
+    --control: #9a9a9a;
+    --hover: #ffffff14;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body { overflow-x: hidden; user-select: none; cursor: default; }
+#popover { padding: 12px 16px 8px; }
+#output, .state, .measures { color: var(--quiet); font-size: 0.8125rem; }
+#output { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+h2 { font-size: 0.875rem; font-weight: 600; }
+
+.computer {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  column-gap: 12px;
+  padding: 6px 0;
+}
+.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.state, .measures, .volume { grid-column: 1 / -1; }
+#alerts > *, #sharing > * { margin: 8px 0; }
+.problem { overflow-wrap: anywhere; }
+
+.card { padding: 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); }
+.card p { margin: 4px 0 10px; color: var(--quiet); }
+.buttons { display: flex; gap: 8px; }
+.buttons button { flex: 1; }
+.line { display: flex; align-items: center; gap: 8px; min-height: 36px; }
+.line > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+button {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--edge);
+  border-radius: 4px;
+  color: var(--text);
+  background: var(--card);
+  font: inherit;
+}
+button:hover { background-image: linear-gradient(var(--hover), var(--hover)); }
+button.accent { border-color: transparent; color: AccentColorText; background-color: AccentColor; }
+button.plain { border-color: transparent; background-color: transparent; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.switch {
+  position: relative;
+  width: 40px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.switch::before, .switch::after { content: ""; position: absolute; top: 50%; translate: 0 -50%; }
+.switch::before {
+  inset-inline: 0;
+  height: 20px;
+  border: 1px solid var(--control);
+  border-radius: 10px;
+}
+.switch::after {
+  left: 4px;
+  width: 12px;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--control);
+  transition: left 0.12s;
+}
+.switch[aria-checked="true"]::before { border-color: AccentColor; background: AccentColor; }
+.switch[aria-checked="true"]::after { left: 24px; background: AccentColorText; }
+
+.volume { appearance: none; width: 100%; height: 28px; background: none; }
+.volume::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, AccentColor var(--filled), var(--control) var(--filled));
+}
+.volume::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  margin-top: -7px;
+  border: 4px solid var(--card);
+  border-radius: 9px;
+  background: AccentColor;
+  box-shadow: 0 0 0 1px var(--control);
+}
+
+footer { display: flex; justify-content: space-between; margin: 6px -8px 0; padding-top: 4px; border-top: 1px solid var(--edge); }
+footer button { color: var(--quiet); }
+footer button[aria-expanded="true"] { color: var(--text); font-weight: 600; }
+#menu { padding: 6px 0; }
+#menu > .plain { margin-left: -12px; }
+
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (forced-colors: active) {
+  .switch::after { background: ButtonText; }
+  .switch::before { border-color: ButtonText; }
+  .switch[aria-checked="true"]::before { forced-color-adjust: none; background: Highlight; }
+  .switch[aria-checked="true"]::after { forced-color-adjust: none; background: HighlightText; }
+  .volume::-webkit-slider-runnable-track, .volume::-webkit-slider-thumb { forced-color-adjust: none; }
+}

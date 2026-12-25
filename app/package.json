@@ -1,0 +1,1 @@
+{"name":"aria","private":true,"type":"module","scripts":{"build":"node build.mjs"},"devDependencies":{"typescript":"^7.1.2"}}

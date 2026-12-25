@@ -1,0 +1,195 @@
+//! The tray icon and its popover. Everything else happens in `aria-engine`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(debug_assertions)]
+#[global_allocator]
+static GUARD: aria_engine::Guard = aria_engine::Guard;
+
+mod tray;
+
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use aria_engine::engine::{Engine, Options, View};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+
+const POPOVER: &str = "popover";
+const PORT: u16 = 47_800;
+
+#[derive(Default)]
+struct Aria {
+    engine: Mutex<Option<Engine>>,
+    /// Why there is no engine.
+    trouble: Mutex<Option<String>>,
+    quitting: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Aria {
+    fn start(&self) {
+        let mut engine = lock(&self.engine);
+        if engine.is_some() || self.quitting.load(SeqCst) {
+            return;
+        }
+        let result = options().and_then(Engine::start);
+        *lock(&self.trouble) = result.as_ref().err().map(|e| e.to_string());
+        *engine = result.ok();
+    }
+
+    fn view(&self) -> View {
+        let running = lock(&self.engine).as_ref().map(Engine::view);
+        running.unwrap_or_else(|| View {
+            problem: lock(&self.trouble).clone(),
+            ..View::default()
+        })
+    }
+}
+
+/// The user's own keys on every network, unless a test says otherwise.
+fn options() -> Result<Options, Box<dyn std::error::Error>> {
+    let test = |name: &str| std::env::var(name).ok();
+    let place = |s: String| {
+        let (name, address) = s.split_once('=').ok_or("ARIA_PLACE: name=address:port")?;
+        Ok::<_, Box<dyn std::error::Error>>((name.to_string(), address.parse()?))
+    };
+    Ok(Options {
+        profile: test("ARIA_PROFILE").unwrap_or_default(),
+        ip: test("ARIA_IP").map_or(Ok([0, 0, 0, 0].into()), |ip| ip.parse())?,
+        port: PORT,
+        places: test("ARIA_PLACE")
+            .map(place)
+            .transpose()?
+            .into_iter()
+            .collect(),
+    })
+}
+
+#[tauri::command]
+fn view(aria: State<Aria>) -> View {
+    aria.view()
+}
+
+/// What the user chose in the popover. `id` is a computer; the engine ignores unknown ones.
+#[tauri::command]
+fn act(aria: State<Aria>, action: &str, id: &str, value: u8) {
+    let engine = lock(&aria.engine);
+    let Some(engine) = engine.as_ref() else {
+        return;
+    };
+    match action {
+        "hear" => engine.hear(id, value != 0),
+        "volume" => engine.set_volume(id, value, false),
+        "saveVolume" => engine.set_volume(id, value, true),
+        "allow" => engine.allow(id, value != 0),
+        "notNow" => engine.not_now(id),
+        "stop" => engine.stop_sharing(),
+        "playHere" => engine.play_here(),
+        "forget" => engine.forget(id),
+        _ => {}
+    }
+}
+
+#[tauri::command]
+fn fit(app: AppHandle, height: f64) {
+    tray::fit(&app, height);
+}
+
+#[tauri::command]
+fn hide(app: AppHandle) {
+    tray::hide(&app);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    tray::hide(&app);
+    // Not on the window's own thread: saying goodbye to other computers takes a moment.
+    thread::spawn(move || {
+        stop(&app);
+        app.exit(0);
+    });
+}
+
+fn stop(app: &AppHandle) {
+    let aria = app.state::<Aria>();
+    aria.quitting.store(true, SeqCst);
+    let engine = lock(&aria.engine).take();
+    drop(engine);
+}
+
+/// Keeps the icon, and the popover while it is open, up to date.
+fn watch(app: &AppHandle) {
+    let aria = app.state::<Aria>();
+    let (mut shown, mut tried) = (None, Instant::now());
+    while !aria.quitting.load(SeqCst) {
+        if tried.elapsed() > Duration::from_secs(3) {
+            tried = Instant::now();
+            aria.start(); // once another copy of Aria has made room
+        }
+        let view = aria.view();
+        tray::update(app, &view);
+        let open = tray::is_open(app);
+        if !open {
+            shown = None;
+        } else if shown.as_ref() != Some(&view) {
+            let _ = app.emit_to(POPOVER, "view", &view);
+            shown = Some(view);
+        }
+        thread::sleep(Duration::from_millis(if open { 200 } else { 500 }));
+    }
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        // Must come first. Starting Aria again opens the popover of the copy that runs.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            tray::open(app);
+        }))
+        .manage(Aria::default())
+        .manage(tray::Popover::default())
+        .invoke_handler(tauri::generate_handler![view, act, fit, hide, quit])
+        .setup(|app| {
+            tray::create(app)?;
+            WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::App("index.html".into()))
+                .title("Aria")
+                .inner_size(tray::WIDTH, 200.0)
+                .decorations(false)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .visible(false)
+                .build()?;
+            app.state::<Aria>().start();
+            // Started by hand, so show where it lives.
+            tray::open(app.handle());
+            let handle = app.handle().clone();
+            thread::spawn(move || watch(&handle));
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(false) => tray::hide(window.app_handle()),
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close(); // Alt+F4 closes the popover, not Aria
+                tray::hide(window.app_handle());
+            }
+            _ => {}
+        })
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|app, event| {
+            if let RunEvent::Exit = event {
+                stop(app);
+            }
+        }),
+        Err(e) => {
+            eprintln!("Aria could not start: {e}");
+            std::process::exit(1);
+        }
+    }
+}

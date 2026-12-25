@@ -1,0 +1,6 @@
+{
+  "identifier": "popover",
+  "description": "The popover may only listen for the state it shows. Its own commands are in main.rs.",
+  "windows": ["popover"],
+  "permissions": ["core:event:allow-listen"]
+}

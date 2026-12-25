@@ -234,13 +234,45 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-24: The tray app, first version, for Windows 11
+
+**Decision, by the user:** start the app on Windows 11 although Phase 0 is unproven on a real Linux computer and on Windows 10.
+
+**Structure**
+- `crates/aria-engine` does everything the app does. `aria-cli run` drives it without a window. `app/` is only the icon and the popover.
+- Capture and playback moved from `aria-cli` to `crates/aria-platform`, so there is one version of each.
+
+**Who starts what**
+- The switch is on the computer with the headphones, as in the brief. It calls the other computer and asks to hear it (`Ask`). If that is allowed there, that computer calls back, so sound still starts from its side, over the connection built in Phase 2. The callback goes only to the address the request came from.
+- Approval is stored with the paired key and covers one direction. "Not now" lasts 10 minutes. "Stop" lasts until the user allows it again or restarts Aria. Removing a computer ends its sound at once.
+- Paired computers from before this version start without approval. An older `aria-cli.exe` cannot read the new list and reports it as damaged.
+- A paired computer cannot push sound here: only computers switched on here are accepted.
+- Both computers now need TCP port 47800 open, not only the listener.
+
+**Sound never moves from headphones to speakers by itself.** `cpal`'s default device follows Windows to any new default output, so `listen` broke this rule until now. Playback now holds on to one device. If it disappears, Aria pauses and offers "Play on this output". If the user picks another output while the old one is still there, Aria follows within about 2 s.
+
+**Echo:** sharing can now start while remote sound is already playing. Capture then leaves Aria's sound out from its first sample.
+
+**Tauri 2.13** includes `tokio` and `mio`, which crash here when given a network socket (see "mio"). Aria gives them none, and all its networking stays in `aria-net`. A tiny Tauri app started and quit 5 times out of 5 with the VPN connected.
+
+**Evidence, on this PC**
+- `node tests/window.mjs` clicks through the real window with a stand-in for the other computer: 26 checks, all passed in 4 runs. It covers hearing, volume, asking, Not now, Allow, Stop, removing and quitting (0.3 to 0.6 s).
+- `stream-suite app`: asked twice and told to wait, nothing sent before Allow, no echo of the tone that was already playing, stopped and quit when told to.
+- Idle with the popover closed: Aria 0.2% of a core, 0.6% with Windows' web view, 147 MB in all. The goal is 0.5%.
+
+**Not done yet:** pairing in the popover (use `aria-cli pair`, with the app closed), "Connect by address", "Also play sound here", open at login, notifications for requests, an installer.
+
+**Not tested:** two real computers, really unplugging or switching headphones (only the decisions are tested), Windows Firewall's question for `aria.exe`, Narrator, high contrast, clicking the real tray icon, a second screen.
+
+**A lesson about tests:** two of my own stopped test runs used two full cores for two hours, and sound tests failed at random meanwhile. Compare with an older version, and look at the processor load, before blaming new code.
+
 ## 2026-12-24: Sharing and listening at once
 
 **Choice**
 - `both <name>` shares with that computer and plays what paired computers send, in one program. Run it on both computers; either may start first.
 - While another computer is connected, capture leaves out Aria's own playback (exclude mode). Remote sound plays only once that is confirmed. Ten seconds after the last computer leaves, capture returns to ordinary loopback, which has no Windows gaps.
-- `share` and `both` use the same capture code, `roles::capture`. It also follows a changed output, keeping its mode.
-- It asks before sharing. Before the yes, nothing is sent or played. Answering no ends the program, listening included.
+- `share`, `both` and the app use the same capture code, `capture::capture`. It also follows a changed output, keeping its mode.
+- It asks before sharing, and sends nothing before the yes. Remote sound may play before that, because nothing captures it yet. Answering no ends the program, listening included.
 - It ends when the other computer stops listening, as `share` does.
 - It holds the same lock as `share`, so no second copy of Aria can listen or share on that computer.
 
@@ -282,7 +314,9 @@ Seen while testing on this PC with Astrill connected. The code in `aria-net` had
 - Three test programs hung while exiting; two of them were seen to have passed all their tests first. In the one examined, only the main thread was left, no connection was open, and Astrill's `ASProxy64.dll` was loaded. Windows would not end it. The VPN is suspected, not confirmed. `aria-cli` was not seen to do this.
 - Three tests in `tests/attacks.rs` failed once, together, beside a heavy simulation. Their messages were not kept. They passed in all eight runs seen to finish after that, three of them beside the simulation. Unexplained.
 
-**To do:** repeat with Astrill closed, and check that the tray app always quits.
+- Once more, the `links` test passed everything and `cargo test` then did not end within its time limit. It was not examined. Stuck programs keep their files locked, so use another `--target-dir`. The tray app has quit every time so far.
+
+**To do:** repeat with Astrill closed.
 
 ## 2026-12-24: The delay limit is 200 ms
 

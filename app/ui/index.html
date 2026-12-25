@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Aria</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <main id="popover">
+      <p id="output"></p>
+      <section id="alerts" aria-live="polite"></section>
+      <section id="computers"></section>
+      <section id="sharing"></section>
+      <footer>
+        <button id="details" class="plain" aria-expanded="false"></button>
+        <button id="more" class="plain" aria-expanded="false" aria-controls="menu"></button>
+      </footer>
+      <section id="menu" hidden></section>
+    </main>
+  </body>
+</html>

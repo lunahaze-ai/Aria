@@ -195,6 +195,10 @@ impl Connection {
         &self.peer
     }
 
+    pub(crate) fn address(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.frames.stream.peer_addr()
+    }
+
     pub fn send(&mut self, message: &Message) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Closed);

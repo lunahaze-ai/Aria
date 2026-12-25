@@ -56,6 +56,24 @@ impl From<keyring_core::Error> for Error {
 pub struct Paired {
     pub key: PublicKey,
     pub name: String,
+    /// It may hear this computer. Being paired alone does not allow that.
+    pub allowed: bool,
+    /// Hear it here, whenever it can be reached,
+    pub on: bool,
+    /// this loud, in percent.
+    pub volume: u8,
+}
+
+impl Paired {
+    pub fn new(key: PublicKey, name: impl Into<String>) -> Self {
+        Self {
+            key,
+            name: name.into(),
+            allowed: false,
+            on: false,
+            volume: 100,
+        }
+    }
 }
 
 pub struct Store {
@@ -133,6 +151,15 @@ impl Store {
         Ok(self.entry("paired")?.set_secret(&encode(&all))?)
     }
 
+    /// Changes a computer that is still paired. Does nothing if it has been forgotten.
+    pub fn change(&self, changed: &Paired) -> Result<(), Error> {
+        let mut all = self.paired()?;
+        for p in all.iter_mut().filter(|p| p.key == changed.key) {
+            *p = changed.clone();
+        }
+        Ok(self.entry("paired")?.set_secret(&encode(&all))?)
+    }
+
     pub fn forget(&self, key: &PublicKey) -> Result<(), Error> {
         let mut all = self.paired()?;
         all.retain(|p| p.key != *key);
@@ -152,28 +179,37 @@ impl Store {
 }
 
 fn encode(all: &[Paired]) -> Vec<u8> {
-    let mut out = vec![1]; // version
+    let mut out = vec![2]; // version
     for p in all {
         out.extend(p.key);
         out.push(p.name.len() as u8);
         out.extend(p.name.as_bytes());
+        out.push(p.allowed as u8 | (p.on as u8) << 1);
+        out.push(p.volume);
     }
     out
 }
 
 fn decode(bytes: &[u8]) -> Option<Vec<Paired>> {
-    let (1, mut rest) = bytes.split_first().map(|(v, r)| (*v, r))? else {
-        return None;
-    };
+    let (version, mut rest) = bytes.split_first()?;
     let mut all = Vec::new();
     while !rest.is_empty() {
         let (key, more) = rest.split_first_chunk::<32>()?;
         let (length, more) = more.split_first()?;
-        let (name, more) = more.split_at_checked(*length as usize)?;
-        all.push(Paired {
-            key: *key,
-            name: std::str::from_utf8(name).ok()?.into(),
-        });
+        let (name, mut more) = more.split_at_checked(*length as usize)?;
+        let mut p = Paired::new(*key, std::str::from_utf8(name).ok()?);
+        match version {
+            1 => {} // before computers could be heard without a command
+            2 => {
+                let ([flags @ 0..4, volume @ 0..=100], after) = more.split_first_chunk()? else {
+                    return None;
+                };
+                (p.allowed, p.on, p.volume) = (flags & 1 != 0, flags & 2 != 0, *volume);
+                more = after;
+            }
+            _ => return None,
+        }
+        all.push(p);
         rest = more;
     }
     Some(all)
@@ -187,8 +223,10 @@ mod tests {
     fn list_round_trip_and_damage() {
         let all: Vec<_> = (0..MAX_PAIRED as u8)
             .map(|i| Paired {
-                key: [i; 32],
-                name: "é".repeat(32),
+                allowed: i % 2 == 0,
+                on: i % 3 == 0,
+                volume: i,
+                ..Paired::new([i; 32], "é".repeat(32))
             })
             .collect();
         let bytes = encode(&all);
@@ -197,6 +235,11 @@ mod tests {
         for n in [0, 1 + 20, bytes.len() - 1] {
             assert!(decode(&bytes[..n]).is_none());
         }
+        // Lists from before approvals existed: nobody may hear this computer yet.
+        let mut old = vec![1];
+        old.extend([7; 32]);
+        old.extend(b"\x03Den");
+        assert_eq!(decode(&old).unwrap(), [Paired::new([7; 32], "Den")]);
     }
 
     /// Uses the real credential store, under a name of its own.
@@ -206,11 +249,11 @@ mod tests {
         let open = || Store::open(&format!("unit test {}", std::process::id())).unwrap();
         let first = *open().identity().unwrap().public();
         assert_eq!(first, *open().identity().unwrap().public());
-        let p = Paired {
-            key: [7; 32],
-            name: "Laptop".into(),
-        };
+        let mut p = Paired::new([7; 32], "Laptop");
         open().remember(p.clone()).unwrap();
+        (p.allowed, p.volume) = (true, 30);
+        open().change(&p).unwrap();
+        open().change(&Paired::new([8; 32], "Gone")).unwrap();
         assert_eq!(open().paired().unwrap(), [p]);
         open().forget(&[7; 32]).unwrap();
         assert!(open().paired().unwrap().is_empty());

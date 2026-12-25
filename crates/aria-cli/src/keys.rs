@@ -135,10 +135,7 @@ pub fn pair(address: Option<&str>) -> Result<(), Box<dyn Error>> {
         name => name.to_string(),
     };
     let key = ask(pending, &name)?;
-    store.remember(Paired {
-        key,
-        name: name.clone(),
-    })?;
+    store.remember(Paired::new(key, &name))?;
     println!("paired with {name}");
     Ok(())
 }

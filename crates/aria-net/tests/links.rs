@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aria_net::connection::Identity;
-use aria_net::link::{Heard, STREAMS, Server, Status, Transmitter};
+use aria_net::link::{Heard, Reply, STREAMS, Server, Status, Transmitter, ask};
 use aria_net::media::SAMPLES;
 use aria_net::{Error, PublicKey};
 
@@ -164,6 +164,64 @@ fn stopping_the_listener_ends_sending() {
             Some(_) => panic!("must not try to reconnect"),
             None => assert!(start.elapsed() < Duration::from_secs(3)),
         }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Hearing a computer needs its yes, and only the one that asked is told where to call.
+#[test]
+fn a_listener_asks_and_gets_the_answer() {
+    let (me, friend, stranger) = (new(), new(), new());
+    let mut asked = serve(&friend, 0, &[&me]);
+    let (address, port) = (asked.address(), 40_123);
+    let mut try_as = |who: &Arc<Identity>, reply: Option<Reply>| {
+        let (who, expected) = (who.clone(), *friend.public());
+        let asking = thread::spawn(move || ask(address, &who, |k| *k == expected, port));
+        let mut seen = None;
+        while !asking.is_finished() {
+            if let Heard::Asked {
+                peer,
+                address,
+                answer,
+            } = asked.receive()
+            {
+                seen = Some((peer, address));
+                if let Some(reply) = reply {
+                    answer.give(reply);
+                }
+            }
+        }
+        (asking.join().unwrap(), seen)
+    };
+    let here = Some((*me.public(), (HERE, port).into()));
+    for reply in [Reply::Yes, Reply::Waiting, Reply::No] {
+        let (got, seen) = try_as(&me, Some(reply));
+        assert_eq!((got.unwrap(), seen), (reply, here));
+    }
+    // No answer is a no.
+    assert_eq!(try_as(&me, None).0.unwrap(), Reply::No);
+    let (got, seen) = try_as(&stranger, Some(Reply::Yes));
+    assert!(matches!(got, Err(Error::NotTrusted)) && seen.is_none());
+}
+
+/// A paired computer cannot push its sound on someone who did not ask for it.
+#[test]
+fn unwanted_sound_is_refused_and_a_dismissed_computer_leaves() {
+    let (me, friend, other) = (new(), new(), new());
+    let mut server = serve(&me, 0, &[&friend, &other]);
+    let wanted = *friend.public();
+    server.hear_only(move |k| *k == wanted);
+    let (refused, joined) = call(&mut server, &other);
+    assert!(matches!(refused.err(), Some(Error::Full)) && joined.is_none());
+
+    let (link, joined) = call(&mut server, &friend);
+    let (link, start) = (link.unwrap(), Instant::now());
+    server.dismiss(joined.unwrap());
+    while !matches!(server.receive(), Heard::Left { channel: 0 }) {
+        assert!(start.elapsed() < Duration::from_secs(3), "still there");
+    }
+    while !matches!(link.status(), Some(Status::Ended(Error::Closed))) {
+        assert!(start.elapsed() < Duration::from_secs(3), "was not told");
         thread::sleep(Duration::from_millis(20));
     }
 }

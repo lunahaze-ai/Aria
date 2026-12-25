@@ -27,7 +27,7 @@ pub enum Error {
     Declined,
     /// Pairing broke off after it had begun. It must not start again without the user.
     Interrupted,
-    /// The listener already hears as many computers as it can.
+    /// The listener already hears as many computers as it can, or does not want this one.
     Full,
     /// The system's secure random numbers are unavailable.
     NoRandom,
@@ -43,7 +43,9 @@ impl fmt::Display for Error {
             Error::NotTrusted => f.write_str("the computers are not paired"),
             Error::Declined => f.write_str("pairing was declined"),
             Error::Interrupted => f.write_str("pairing was interrupted; start it again"),
-            Error::Full => f.write_str("the other computer is already listening to four others"),
+            Error::Full => f.write_str(
+                "the other computer does not want this sound, or already hears four others",
+            ),
             Error::NoRandom => f.write_str("secure random numbers are unavailable"),
         }
     }

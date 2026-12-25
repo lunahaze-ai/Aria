@@ -8,6 +8,8 @@ mod listen;
 #[cfg(windows)]
 mod roles;
 #[cfg(windows)]
+mod run;
+#[cfg(windows)]
 mod share;
 #[cfg(windows)]
 mod stream;
@@ -30,9 +32,10 @@ const USAGE: &str = "usage:
   aria-cli replay <file>                try the playback buffer on saved arrival times
   aria-cli share <name or address> [seconds]   Windows: share ALL sound of this computer, after a yes
   aria-cli both <name or address> [seconds] [local ip]   Windows: share as above, and listen at the same time
+  aria-cli run [local ip] [port] [name=address:port]...   Windows: everything the app does, without a window
   aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|both|idle]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|both|app|idle]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;
@@ -57,7 +60,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(&"listen") if args.len() <= 4 => {
             let ip = args.get(2).copied().unwrap_or("0.0.0.0");
             #[cfg(windows)]
-            let _claim = share::claim(false)?;
+            let _claim = aria_engine::lock::claim(false)?;
             println!("listening on {ip}, TCP and UDP port {PORT}");
             let identity = Arc::new(keys::store()?.identity()?);
             let server = Server::open(ip.parse()?, PORT, identity, keys::is_paired)?;
@@ -78,6 +81,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             share::both(args[1], secs, args.get(3).unwrap_or(&"0.0.0.0"))
         }
         #[cfg(windows)]
+        Some(&"run") => run::run(&args[1..]),
+        #[cfg(windows)]
         Some(&"send") if (2..=4).contains(&args.len()) => {
             win::init_com()?;
             stream::send_test_tone(args[1], secs(2)?, args.get(3) == Some(&"high"))
@@ -93,6 +98,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             roles::suite()
         }
         // Internal roles used by the suites.
+        #[cfg(windows)]
+        Some(&"peer") => stream::peer(),
         #[cfg(windows)]
         Some(&"roles") => {
             win::init_com()?;

@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::error::Error;
-use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -13,9 +12,11 @@ use aria_net::link::{Server, Status, Transmitter};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_core::BOOL;
 
-use crate::roles::{self, Event, Role, Speaker};
-use crate::stream::{Sender, connect};
+use crate::stream::connect;
 use crate::{keys, listen};
+use aria_engine::lock::claim;
+use aria_engine::sender::Sender;
+use aria_platform::capture::{self, Event, Role, Speaker};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -27,21 +28,6 @@ unsafe extern "system" fn stop(_: u32) -> BOOL {
     // When the window is closing, Windows ends the program as soon as this returns.
     thread::sleep(Duration::from_secs(1));
     true.into()
-}
-
-/// Listening and sharing in two separate programs would send the received sound back out, so
-/// only one of them may run. `sharing`: whether this is the one that shares.
-pub fn claim(sharing: bool) -> Result<File, Box<dyn Error>> {
-    let file = File::create(std::env::temp_dir().join("aria-role.lock"))?;
-    let (result, other) = if sharing {
-        (file.try_lock(), "listening or sharing")
-    } else {
-        (file.try_lock_shared(), "sharing its sound")
-    };
-    result.map_err(|_| {
-        format!("this computer is already {other}. Stop that first, or the sound would echo")
-    })?;
-    Ok(file)
 }
 
 /// What the notice shows. The capture thread only sets numbers; a slow or paused window must
@@ -157,27 +143,29 @@ fn wait_for<T>(
 fn hear(mut server: Server, role: &Role, done: &AtomicBool) -> Outcome {
     let mut speaker = Speaker::default();
     let mut last: Option<Instant> = None;
-    let mut failed: Option<Instant> = None;
     let running = || !done.load(Relaxed);
     listen::receive(&mut server, running, keys::name_of, |connected, packet| {
         if connected {
             last = Some(Instant::now());
         }
         let wanted = last.is_some_and(|t| t.elapsed() < LINGER);
-        // Without an output, try again now and then.
-        if failed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
-            let result = speaker.update(role, wanted);
-            if let (Err(e), None) = (&result, failed) {
-                println!("cannot play here yet: {e}");
-            }
-            failed = result.is_err().then(Instant::now);
+        match speaker.update(role, wanted) {
+            Ok(report) => told(report),
+            Err(e) => println!("cannot play here yet: {e}"),
         }
-        if let (Some(player), Some(packet)) = (&mut speaker.player, packet) {
+        if let (Some(player), Some(packet)) = (&mut speaker.output.player, packet) {
             player.push(&packet);
         }
         Ok(())
     })?;
-    speaker.update(role, false)
+    told(speaker.update(role, false)?);
+    Ok(())
+}
+
+fn told(report: Option<String>) {
+    if let Some(report) = report {
+        println!("player: {report}");
+    }
 }
 
 /// Asks, then sends everything this computer plays, apart from what Aria itself plays.
@@ -238,25 +226,10 @@ fn capture(
         notice.loudest.fetch_max(loudest.to_bits(), Relaxed);
         sender.borrow_mut().push(samples);
     };
-    roles::capture(role, running, sink, |event| {
+    capture::capture(role, running, sink, |event| {
         if let Event::Output(there) = event {
             notice.no_output.store(!there, Relaxed);
         }
     })?;
     Ok(ended)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn listening_and_sharing_exclude_each_other() {
-        let Ok(first) = claim(false) else {
-            return; // the user is sharing right now
-        };
-        let second = claim(false).expect("two may listen, for tests");
-        assert!(claim(true).is_err());
-        drop((first, second));
-    }
 }

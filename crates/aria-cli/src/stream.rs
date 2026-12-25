@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aria_core::{FRAMES, SAMPLES, SILENT_BLOCKS};
+use aria_core::{FRAMES, SAMPLES};
 use aria_net::connection::Identity;
-use aria_net::link::{Heard, Server, Status, Transmitter};
+use aria_net::link::{self, Heard, Reply, Server, Status, Transmitter};
 use aria_platform::store::{Paired, Store};
 use windows::Win32::Media::Audio::IAudioClient;
 use windows::Win32::Media::Audio::{
@@ -17,76 +17,15 @@ use windows::Win32::Media::Audio::{
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
 };
 
+use aria_engine::sender::Sender;
+
 use crate::keys::{self, PROFILE};
 use crate::listen;
-use crate::roles::{self, Role, Speaker};
+use crate::roles;
 use crate::win::{self, Killed, OTHER_HZ, TONE_DBFS};
+use aria_platform::capture::{self, Role, Speaker};
 
 type Outcome = Result<(), Box<dyn Error>>;
-
-/// Cuts captured sound into packets and sends them over an encrypted link.
-pub struct Sender {
-    pub link: Transmitter,
-    audio: [i16; SAMPLES],
-    fill: usize,
-    /// 5 ms blocks so far, sent or not.
-    blocks: u64,
-    /// Silent ones in a row, and how many were not sent because of that.
-    quiet: u32,
-    spared: u64,
-    failed: u64,
-    last: Option<Instant>,
-    longest: Duration,
-}
-
-impl Sender {
-    pub fn new(link: Transmitter) -> Self {
-        Self {
-            link,
-            audio: [0; SAMPLES],
-            fill: 0,
-            blocks: 0,
-            quiet: 0,
-            spared: 0,
-            failed: 0,
-            last: None,
-            longest: Duration::ZERO,
-        }
-    }
-
-    pub fn push(&mut self, samples: &[f32]) {
-        let now = Instant::now();
-        if let Some(last) = self.last.replace(now) {
-            self.longest = self.longest.max(now - last);
-        }
-        for &s in samples {
-            self.audio[self.fill] = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-            self.fill += 1;
-            if self.fill == SAMPLES {
-                let silent = self.audio.iter().all(|s| *s == 0);
-                self.quiet = if silent { self.quiet + 1 } else { 0 };
-                if self.quiet > SILENT_BLOCKS {
-                    self.quiet = SILENT_BLOCKS + 1;
-                    self.spared += 1;
-                } else if !self.link.send(self.blocks * FRAMES as u64, &self.audio) {
-                    self.failed += 1;
-                }
-                self.blocks += 1;
-                self.fill = 0;
-            }
-        }
-    }
-
-    pub fn report(&self) {
-        println!(
-            "sender: packets={} silent, spared={} not sent={} longest pause={:.1} ms",
-            self.blocks - self.spared,
-            self.spared,
-            self.failed,
-            self.longest.as_secs_f64() * 1e3
-        );
-    }
-}
 
 /// Opens a link to a paired computer, by name or address.
 pub fn connect(who: &str) -> Result<Transmitter, Box<dyn Error>> {
@@ -164,7 +103,7 @@ pub fn loop_role(secs: f64, toggle: bool) -> Outcome {
     let sent = std::cell::Cell::new(0);
     let mut switches = Vec::new();
     let start = Instant::now();
-    roles::capture(
+    capture::capture(
         &role,
         || start.elapsed().as_secs_f64() < secs,
         |samples| {
@@ -172,7 +111,7 @@ pub fn loop_role(secs: f64, toggle: bool) -> Outcome {
             sent.set(sender.blocks);
         },
         |event| {
-            if let roles::Event::Switched { excluding, .. } = event {
+            if let capture::Event::Switched { excluding, .. } = event {
                 switches.push((sent.get() as f64 * 0.005, excluding));
             }
         },
@@ -234,7 +173,7 @@ fn listen_by_role(
             let periods = start.elapsed().as_millis() / TOGGLE.as_millis();
             speaker.update(role, !toggle || periods % 2 == 1)?;
             if let Some(packet) = packet {
-                if let Some(p) = &mut speaker.player {
+                if let Some(p) = &mut speaker.output.player {
                     p.push(&packet);
                 }
                 if toggle {
@@ -248,7 +187,7 @@ fn listen_by_role(
     if got == 0 {
         return Err(listen::NOTHING.into());
     }
-    if speaker.interrupted {
+    if speaker.output.interrupted {
         return Err("playback was interrupted".into());
     }
     Ok(received)
@@ -320,12 +259,8 @@ impl TestKeys {
         let public =
             |i: usize| -> Result<_, Box<dyn Error>> { Ok(*keys.0[i].identity()?.public()) };
         for i in [1, 2] {
-            let pair = |key, name: &str| Paired {
-                key,
-                name: name.into(),
-            };
-            keys.0[0].remember(pair(public(i)?, TEST_KEYS[i]))?;
-            keys.0[i].remember(pair(public(0)?, TEST_KEYS[0]))?;
+            keys.0[0].remember(Paired::new(public(i)?, TEST_KEYS[i]))?;
+            keys.0[i].remember(Paired::new(public(0)?, TEST_KEYS[0]))?;
         }
         Ok(keys)
     }
@@ -345,7 +280,7 @@ impl Drop for TestKeys {
     }
 }
 
-/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix", "share", "both" or "idle".
+/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix", "share", "both", "app" or "idle".
 pub fn suite(only: Option<&str>) -> Outcome {
     let wanted = |name| only.is_none_or(|o| o == name);
     if wanted("tone") {
@@ -377,6 +312,9 @@ pub fn suite(only: Option<&str>) -> Outcome {
     }
     if wanted("both") {
         both_test()?;
+    }
+    if wanted("app") {
+        app_test()?;
     }
     if only == Some("idle") {
         idle_test()?;
@@ -790,6 +728,174 @@ fn both_test() -> Outcome {
             println!("    {f}");
         }
     }
+    println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
+/// Calls a listener and sends a 1 kHz tone until it has had enough.
+fn send_tone(to: std::net::SocketAddr, me: Arc<Identity>) -> Result<(), String> {
+    let link = Transmitter::start(to, me, |_| true).map_err(|e| e.to_string())?;
+    let (mut sender, begin) = (Sender::new(link), Instant::now());
+    let step = std::f64::consts::TAU * win::OWN_HZ / 48_000.0;
+    for block in 0.. {
+        let due = Duration::from_millis(5) * block as u32;
+        thread::sleep(due.saturating_sub(begin.elapsed()));
+        if let Some(Status::Ended(_)) = sender.link.status() {
+            break;
+        }
+        let sample = |n: usize| (0.01 * (step * (block * FRAMES + n) as f64).sin()) as f32;
+        let audio: Vec<f32> = (0..SAMPLES).map(|i| sample(i / 2)).collect();
+        sender.push(&audio);
+    }
+    Ok(())
+}
+
+/// The other computer for `tests/window.mjs`, on port 47,801 of this one, with throwaway keys.
+/// Lets the app hear a tone. Typing "ask" asks to hear the app; the end of the input ends it.
+pub fn peer() -> Outcome {
+    let keys = TestKeys::new()?;
+    let app = *keys.0[0].identity()?.public();
+    let me = Arc::new(keys.0[1].identity()?);
+    let here = std::net::Ipv4Addr::LOCALHOST;
+    let (own, to) = (crate::PORT + 1, (here, crate::PORT).into());
+    let mut server = Server::open(here.into(), own, me.clone(), move |k| *k == app)?;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ending, asker) = (done.clone(), me.clone());
+    thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if line == "ask" {
+                let reply = link::ask(to, &asker, |k| *k == app, own);
+                println!("asked: {reply:?}");
+            }
+        }
+        ending.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    println!("ready");
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        match server.receive() {
+            Heard::Asked { answer, .. } => {
+                println!("the app wants to hear this");
+                answer.give(Reply::Yes);
+                let me = me.clone();
+                thread::spawn(move || println!("tone ended: {:?}", send_tone(to, me)));
+            }
+            Heard::Joined { .. } => println!("hearing the app"),
+            Heard::Left { .. } => println!("the app stopped"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runs the app's engine without a window. This test is the other computer.
+fn app_test() -> Outcome {
+    println!("[10] app: asking, allowing while its sound plays, stopping, switching off, quitting");
+    println!("    (sound from your other apps makes this test fail)");
+    let keys = TestKeys::new()?;
+    let aria = *keys.0[0].identity()?.public();
+    let me = Arc::new(keys.0[1].identity()?);
+    let mut peer = keys.0[0].paired()?.remove(0);
+    peer.on = true;
+    keys.0[0].change(&peer)?;
+    let here = std::net::Ipv4Addr::LOCALHOST;
+    let (own, app) = (crate::PORT + 1, (here, crate::PORT).into());
+    let mut server = Server::open(here.into(), own, me.clone(), move |k| *k == aria)?;
+    let place = format!("{}={here}:{own}", TEST_KEYS[1]);
+    let mut child = win::me(&["run", "127.0.0.1", &crate::PORT.to_string(), &place])
+        .env(PROFILE, TEST_KEYS[0])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("no input")?;
+    let mut child = Killed(child);
+    let pid = child.0.id();
+    let start = Instant::now();
+    let now = move || start.elapsed().as_secs_f64();
+    let until = move |t: f64| thread::sleep(Duration::from_secs_f64((t - now()).max(0.0)));
+
+    let recorder = thread::spawn(move || -> Result<Vec<f32>, String> {
+        win::init_com().map_err(|e| e.to_string())?;
+        until(0.7);
+        win::activate(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+            .map_err(|e| e.to_string())
+            .and_then(|c| left(&c, 13.0).map_err(|e| e.to_string()))
+    });
+    // Asks to be allowed to hear it, at these times.
+    let asker = me.clone();
+    let asking = thread::spawn(move || {
+        [3.0, 4.0, 5.0, 10.0].map(|t| {
+            until(t);
+            link::ask(app, &asker, |k| *k == aria, own).ok()
+        })
+    });
+    let mut tone = None;
+    let mut noise = None;
+    let mut typed = [
+        (4.5, "allow 1"),
+        (9.0, "stop"),
+        (12.0, "mute 1"),
+        (13.5, "quit"),
+    ]
+    .into_iter()
+    .peekable();
+    let (mut heard, mut first, mut last) = (Vec::<f32>::new(), None, 0.0);
+    while child.0.try_wait()?.is_none() && now() < 25.0 {
+        if noise.is_none() && now() > 2.5 {
+            noise = Some(Killed(win::me(&["tone", "noise", "9"]).spawn()?));
+        }
+        if let Some((_, words)) = typed.next_if(|(at, _)| now() >= *at) {
+            writeln!(stdin, "{words}")?;
+        }
+        match server.receive() {
+            // It wants to hear this computer: call it and send a tone until it has had enough.
+            Heard::Asked { answer, .. } => {
+                answer.give(Reply::Yes);
+                let me = me.clone();
+                tone.get_or_insert_with(|| {
+                    thread::spawn(move || send_tone(app, me).map(|()| now()))
+                });
+            }
+            Heard::Audio { packet, .. } => {
+                first.get_or_insert(now());
+                last = now();
+                heard.resize(packet.position as usize, 0.0);
+                heard.extend(packet.audio.iter().step_by(2).map(|s| *s as f32 / 32768.0));
+            }
+            _ => {}
+        }
+    }
+    let quit = now();
+    let ok = child.0.try_wait()?.is_some_and(|s| s.success());
+    let load = win::cpu_secs(&child.0)? / quit * 100.0;
+    let answers = asking.join().expect("asking panicked");
+    let told = tone.ok_or("it never asked to hear this computer")?;
+    let told = told.join().expect("tone panicked")?;
+    let played = recorder.join().expect("recorder panicked")?;
+    let loud = sounding(&played);
+    let (from, to) = *loud.first().ok_or("it played nothing")?;
+    let level = steady_level(&played[from + 9600..to - 9600], win::OWN_HZ);
+    let gaps = dropouts(&played[from..to]).len();
+    println!("answers to asking: {answers:?}");
+    println!(
+        "it played the tone at {level:.1} dB for {:.1} s, {gaps} gaps",
+        (to - from) as f64 / 48e3
+    );
+    println!(
+        "its sound came from {:.1} to {last:.1} s; switched off at 12.0 s, told so at {told:.1} s; \
+         quit at 13.5 s, gone at {quit:.1} s; processor load {load:.2}% of one core",
+        first.unwrap_or(0.0)
+    );
+    let faults = roles::compare(&heard)?;
+    let begin = win::level(&heard[..4800], win::OWN_HZ);
+    let whole = win::level(&heard, win::OWN_HZ);
+    println!(
+        "the tone in its sound: {whole:.1} dB, in the first 0.1 s {begin:.1} dB; {} faults",
+        faults.len()
+    );
+    let waiting = Some(Reply::Waiting);
+    let mut pass = ok && answers == [waiting, waiting, Some(Reply::Yes), Some(Reply::No)];
+    pass &= loud.len() == 1 && gaps == 0 && (level - TONE_DBFS).abs() < 0.5;
+    pass &= first.is_some_and(|t| t > 4.5) && last < 9.5 && told < 13.0 && quit < 14.5;
+    pass &= begin < -60.0 && faults.iter().all(|f| f.is_windows_gap());
     println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
     Ok(())
 }

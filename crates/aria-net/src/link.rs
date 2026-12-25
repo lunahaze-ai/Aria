@@ -2,6 +2,9 @@
 //!
 //! The computer that is heard calls the listener (`Transmitter` to `Server`), so only the
 //! listener needs an open port: control over TCP, audio over UDP on the same number.
+//!
+//! A listener that wants to hear a computer calls it once and asks (`ask`). If that is allowed
+//! there, the computer calls back as above.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
@@ -35,7 +38,13 @@ enum Event {
         peer: PublicKey,
         connection: usize,
         opener: Opener,
+        leave: Arc<AtomicBool>,
         answer: mpsc::Sender<bool>,
+    },
+    Ask {
+        peer: PublicKey,
+        address: SocketAddr,
+        answer: mpsc::Sender<Reply>,
     },
     End {
         connection: usize,
@@ -46,8 +55,29 @@ struct Stream {
     peer: PublicKey,
     connection: usize,
     opener: Opener,
+    /// Tells the thread that looks after the connection to say goodbye.
+    leave: Arc<AtomicBool>,
     started: bool,
     ended: bool,
+}
+
+/// The answer to "may I hear you?"
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reply {
+    /// Yes: that computer calls back.
+    Yes,
+    /// Someone there has to allow it first.
+    Waiting,
+    No,
+}
+
+/// Where to put the answer. Dropping it means no.
+pub struct Answer(mpsc::Sender<Reply>);
+
+impl Answer {
+    pub fn give(self, reply: Reply) {
+        let _ = self.0.send(reply);
+    }
 }
 
 // Audio is by far the most common case, and boxing it would allocate for every packet.
@@ -67,6 +97,12 @@ pub enum Heard {
     Left {
         channel: usize,
     },
+    /// A paired computer wants to hear this one. If it may, call `address`.
+    Asked {
+        peer: PublicKey,
+        address: SocketAddr,
+        answer: Answer,
+    },
     /// Nothing for a while, or only packets that were refused.
     Nothing,
 }
@@ -81,6 +117,7 @@ pub struct Server {
     silently: Arc<AtomicBool>,
     /// Callers being looked after.
     serving: Arc<AtomicUsize>,
+    wanted: Box<dyn Fn(&PublicKey) -> bool + Send>,
     /// Audio packets refused: unknown, forged or repeated.
     pub refused: u64,
 }
@@ -113,6 +150,7 @@ impl Server {
             closed,
             silently,
             serving,
+            wanted: Box::new(|_| true),
             refused: 0,
         })
     }
@@ -125,6 +163,18 @@ impl Server {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Of the paired computers, take sound only from those for which `wanted` is true.
+    pub fn hear_only(&mut self, wanted: impl Fn(&PublicKey) -> bool + Send + 'static) {
+        self.wanted = Box::new(wanted);
+    }
+
+    /// Stops hearing a computer and tells it so. `Heard::Left` follows.
+    pub fn dismiss(&mut self, channel: usize) {
+        if let Some(s) = &self.streams[channel] {
+            s.leave.store(true, SeqCst);
+        }
     }
 
     /// Waits up to 0.2 s for the next thing to happen. Call it without long breaks.
@@ -173,8 +223,12 @@ impl Server {
                 peer,
                 connection,
                 opener,
+                leave,
                 answer,
             } => {
+                if !(self.wanted)(&peer) {
+                    return Heard::Nothing; // dropping `answer` refuses
+                }
                 let find = |f: &dyn Fn(&Option<Stream>) -> bool| self.streams.iter().position(f);
                 // A computer that calls again replaces its own old stream.
                 let channel = find(&|s| s.as_ref().is_some_and(|s| s.peer == peer))
@@ -188,11 +242,21 @@ impl Server {
                     peer,
                     connection,
                     opener,
+                    leave,
                     started: false,
                     ended: false,
                 });
                 Heard::Joined { channel, peer }
             }
+            Event::Ask {
+                peer,
+                address,
+                answer,
+            } => Heard::Asked {
+                peer,
+                address,
+                answer: Answer(answer),
+            },
             Event::End { connection } => {
                 for (channel, s) in self.streams.iter_mut().enumerate() {
                     if let Some(s) = s.as_mut().filter(|s| s.connection == connection) {
@@ -269,7 +333,8 @@ fn serve(
     [closed, silently]: [&AtomicBool; 2],
 ) {
     let mut heard = Instant::now();
-    while !closed.load(SeqCst) {
+    let leave = Arc::new(AtomicBool::new(false));
+    while !closed.load(SeqCst) && !leave.load(SeqCst) {
         let sent = match c.receive(TICK) {
             Ok(Message::KeepAlive) => c.send(&Message::KeepAlive),
             Ok(Message::Stream { id, key }) => {
@@ -278,6 +343,7 @@ fn serve(
                     peer: *c.peer(),
                     connection,
                     opener: Opener::new(id, &key),
+                    leave: leave.clone(),
                     answer,
                 });
                 match wait.recv_timeout(Duration::from_secs(3)) {
@@ -287,6 +353,22 @@ fn serve(
                         return;
                     }
                 }
+            }
+            Ok(Message::Ask { port }) => {
+                // Only ever call back to where this computer really is.
+                let Ok(from) = c.address() else { return };
+                let (answer, wait) = mpsc::channel();
+                let _ = events.send(Event::Ask {
+                    peer: *c.peer(),
+                    address: SocketAddr::new(from.ip(), port),
+                    answer,
+                });
+                let _ = c.send(&match wait.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Reply::Yes) => Message::Welcome,
+                    Ok(Reply::Waiting) => Message::Waiting,
+                    _ => Message::Refused,
+                });
+                return;
             }
             Err(Error::TimedOut) if heard.elapsed() < GONE => continue,
             // Goodbye, something out of place, or the connection is gone.
@@ -299,6 +381,24 @@ fn serve(
     }
     if !silently.load(SeqCst) {
         let _ = c.send(&Message::Goodbye);
+    }
+}
+
+/// Asks a paired computer whether it may be heard here. If so, it calls the `Server` on `port`.
+pub fn ask(
+    address: SocketAddr,
+    identity: &Identity,
+    expected: impl Fn(&PublicKey) -> bool,
+    port: u16,
+) -> Result<Reply, Error> {
+    let tcp = TcpStream::connect_timeout(&address, PATIENCE)?;
+    let mut c = Connection::open(tcp, identity, expected)?;
+    c.send(&Message::Ask { port })?;
+    match c.receive(PATIENCE)? {
+        Message::Welcome => Ok(Reply::Yes),
+        Message::Waiting => Ok(Reply::Waiting),
+        Message::Refused => Ok(Reply::No),
+        _ => Err(Error::BadMessage),
     }
 }
 

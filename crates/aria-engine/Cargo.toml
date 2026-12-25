@@ -1,0 +1,12 @@
+[package]
+name = "aria-engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aria-core = { path = "../aria-core" }
+aria-net = { path = "../aria-net" }
+aria-platform = { path = "../aria-platform" }
+windows-core = "0.101.0"
+serde = { version = "1.0", features = ["derive"] }

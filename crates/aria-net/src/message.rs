@@ -23,6 +23,12 @@ pub enum Message {
     Goodbye,
     /// What to call this computer, sent while pairing.
     Name(String),
+    /// "May I hear you?" If so, the other computer calls back on this port.
+    Ask {
+        port: u16,
+    },
+    /// Answer to `Ask`: someone there has to allow it first.
+    Waiting,
 }
 
 /// The longest message.
@@ -59,10 +65,15 @@ impl Message {
             Message::KeepAlive => (10, &[]),
             Message::Goodbye => (11, &[]),
             Message::Name(name) => (12, name.as_bytes()),
+            Message::Ask { .. } => (13, &[]),
+            Message::Waiting => (14, &[]),
         };
         out.push(kind);
         if let Message::Stream { id, .. } = self {
             out.extend(id.to_be_bytes());
+        }
+        if let Message::Ask { port } = self {
+            out.extend(port.to_be_bytes());
         }
         out.extend(body);
         out
@@ -97,6 +108,10 @@ impl Message {
                 }
                 Message::Name(name.into())
             }
+            (13, b) => Message::Ask {
+                port: u16::from_be_bytes(b.try_into().ok()?),
+            },
+            (14, []) => Message::Waiting,
             _ => return None,
         })
     }

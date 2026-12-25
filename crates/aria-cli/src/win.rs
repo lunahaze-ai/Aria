@@ -5,26 +5,20 @@
 //! because process loopback excludes the target's whole process *tree*.
 
 use std::io::Write;
-use std::mem::ManuallyDrop;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
-};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetProcessTimes,
-    WaitForSingleObject,
-};
-use windows::Win32::System::Variant::VT_BLOB;
-use windows_core::{Interface, Ref, Result, implement};
+use windows::Win32::System::Threading::GetProcessTimes;
+use windows_core::Result;
+
+use aria_platform::capture::{AudioPriority, Recorder, Signal, default_output, format};
+pub use aria_platform::capture::{activate, endpoint_loopback, init_com};
 
 const RATE: u32 = 48_000;
 pub const OTHER_HZ: f64 = 440.0;
@@ -60,76 +54,26 @@ pub fn noise(n: u64) -> f32 {
 
 /// Aria's own playback, for the role-switching test.
 pub fn play_own(secs: f64) -> Result<()> {
-    play_tone(Signal::Sine(OWN_HZ), secs, false)
+    play_tone(Sound::Sine(OWN_HZ), secs, false)
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Signal {
+enum Sound {
     Sine(f64),
     Bursts,
     Noise,
 }
 
-fn format() -> WAVEFORMATEX {
-    WAVEFORMATEX {
-        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-        nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
-        nBlockAlign: 8,
-        wBitsPerSample: 32,
-        cbSize: 0,
-    }
-}
-
-fn default_output() -> Result<IMMDevice> {
-    unsafe {
-        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        e.GetDefaultAudioEndpoint(eRender, eConsole)
-    }
-}
-
-/// Windows' own scheduling class for audio threads, held until dropped.
-pub struct AudioPriority(HANDLE);
-impl AudioPriority {
-    pub fn new() -> Result<Self> {
-        let class = windows_core::w!("Pro Audio");
-        Ok(Self(unsafe {
-            AvSetMmThreadCharacteristicsW(class, &mut 0)?
-        }))
-    }
-}
-impl Drop for AudioPriority {
-    fn drop(&mut self) {
-        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
-    }
-}
-
-struct Event(HANDLE);
-impl Event {
-    fn new() -> Result<Self> {
-        Ok(Self(unsafe { CreateEventW(None, false, false, None)? }))
-    }
-    fn wait(&self) {
-        unsafe { WaitForSingleObject(self.0, 100) };
-    }
-}
-impl Drop for Event {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
 /// Play a test signal on the default output. `mute_session` mutes only this app in the Windows mixer.
-fn play_tone(signal: Signal, secs: f64, mute_session: bool) -> Result<()> {
+fn play_tone(signal: Sound, secs: f64, mute_session: bool) -> Result<()> {
     unsafe {
         let client: IAudioClient = default_output()?.Activate(CLSCTX_ALL, None)?;
         let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format(), None)?;
-        let event = Event::new()?;
-        client.SetEventHandle(event.0)?;
+        let event = Signal::new()?;
+        client.SetEventHandle(event.handle())?;
         let render: IAudioRenderClient = client.GetService()?;
         let volume: ISimpleAudioVolume = client.GetService()?;
         volume.SetMute(mute_session, std::ptr::null())?;
@@ -151,11 +95,9 @@ fn play_tone(signal: Signal, secs: f64, mute_session: bool) -> Result<()> {
                 let t = n as f64 / RATE as f64;
                 let fade = (t / 0.05).min(1.0);
                 let s = match signal {
-                    Signal::Sine(hz) => {
-                        (fade * amp * (std::f64::consts::TAU * hz * t).sin()) as f32
-                    }
-                    Signal::Noise => self::noise(n),
-                    Signal::Bursts => {
+                    Sound::Sine(hz) => (fade * amp * (std::f64::consts::TAU * hz * t).sin()) as f32,
+                    Sound::Noise => self::noise(n),
+                    Sound::Bursts => {
                         let at = n as usize % (BURST_PERIOD_MS * 48);
                         noise.get(at).copied().unwrap_or(0.0)
                     }
@@ -171,224 +113,6 @@ fn play_tone(signal: Signal, secs: f64, mute_session: bool) -> Result<()> {
         volume.SetMute(false, std::ptr::null())?;
     }
     Ok(())
-}
-
-#[implement(IActivateAudioInterfaceCompletionHandler)]
-struct Activated(mpsc::Sender<()>);
-impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
-    fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
-        let _ = self.0.send(());
-        Ok(())
-    }
-}
-
-/// Capture everything except (or only) the process tree of `pid`.
-pub fn activate(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient> {
-    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
-        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: pid,
-                ProcessLoopbackMode: mode,
-            },
-        },
-    };
-    // ManuallyDrop: PropVariantClear must not free the stack-allocated blob.
-    let variant = ManuallyDrop::new(PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_BLOB,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    blob: BLOB {
-                        cbSize: size_of_val(&params) as u32,
-                        pBlobData: (&raw mut params).cast(),
-                    },
-                },
-            }),
-        },
-    });
-    let (tx, rx) = mpsc::channel();
-    let handler: IActivateAudioInterfaceCompletionHandler = Activated(tx).into();
-    unsafe {
-        let op = ActivateAudioInterfaceAsync(
-            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-            &IAudioClient::IID,
-            Some(&*variant),
-            &handler,
-        )?;
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("audio activation timed out");
-        let mut hr = windows_core::HRESULT(0);
-        let mut unknown = None;
-        op.GetActivateResult(&mut hr, &mut unknown)?;
-        hr.ok()?;
-        unknown.expect("activation returned nothing").cast()
-    }
-}
-
-/// Everything played on the default output, including Aria.
-pub fn endpoint_loopback() -> Result<IAudioClient> {
-    unsafe { default_output()?.Activate(CLSCTX_ALL, None) }
-}
-
-/// A running capture.
-pub struct Recorder {
-    client: IAudioClient,
-    cap: IAudioCaptureClient,
-    event: Event,
-    silence: Vec<f32>,
-    pub gaps: u32,
-}
-
-impl Recorder {
-    pub fn start(client: IAudioClient) -> Result<Self> {
-        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-        unsafe {
-            // Room for 200 ms, so a short delay on our side loses nothing. Adds no latency.
-            let room = 2_000_000;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, room, 0, &format(), None)?;
-            let event = Event::new()?;
-            client.SetEventHandle(event.0)?;
-            let cap = client.GetService()?;
-            client.Start()?;
-            let silence = vec![0.0; RATE as usize * 2];
-            Ok(Self {
-                client,
-                cap,
-                event,
-                silence,
-                gaps: 0,
-            })
-        }
-    }
-
-    pub fn wait(&self) {
-        self.event.wait();
-    }
-
-    /// Hands over everything waiting: capture time in 100 ns units, then interleaved stereo.
-    pub fn drain(&mut self, mut sink: impl FnMut(i64, &[f32])) -> Result<()> {
-        unsafe {
-            while self.cap.GetNextPacketSize()? > 0 {
-                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-                let mut time = 0u64;
-                self.cap
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut time))?;
-                if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
-                    self.gaps += 1;
-                }
-                let samples = frames as usize * 2;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    sink(time as i64, &self.silence[..samples]);
-                } else {
-                    sink(
-                        time as i64,
-                        std::slice::from_raw_parts(data.cast::<f32>(), samples),
-                    );
-                }
-                self.cap.ReleaseBuffer(frames)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        let _ = unsafe { self.client.Stop() };
-    }
-}
-
-/// Captures what the default output plays, also while nothing plays.
-///
-/// Ordinary loopback delivers nothing then, which the listener would take for network trouble. So
-/// this plays silence of its own, which keeps the output running.
-pub struct Tap {
-    device: String,
-    recorder: Recorder,
-    quiet: IAudioClient,
-    render: IAudioRenderClient,
-    size: u32,
-}
-
-impl Tap {
-    /// `excluding`: leave out everything that Aria itself plays.
-    pub fn open(excluding: bool) -> Result<Self> {
-        unsafe {
-            let output = default_output()?;
-            let source = if excluding {
-                activate(
-                    std::process::id(),
-                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-                )?
-            } else {
-                output.Activate(CLSCTX_ALL, None)?
-            };
-            let quiet: IAudioClient = output.Activate(CLSCTX_ALL, None)?;
-            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
-            let room = 5_000_000; // 0.5 s
-            quiet.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, room, 0, &format(), None)?;
-            let this = Self {
-                device: id(&output)?,
-                recorder: Recorder::start(source)?,
-                render: quiet.GetService()?,
-                size: quiet.GetBufferSize()?,
-                quiet,
-            };
-            this.refill()?;
-            this.quiet.Start()?;
-            Ok(this)
-        }
-    }
-
-    fn refill(&self) -> Result<()> {
-        unsafe {
-            let free = self.size - self.quiet.GetCurrentPadding()?;
-            if free > self.size / 2 {
-                self.render.GetBuffer(free)?;
-                let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
-                self.render.ReleaseBuffer(free, silent)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn wait(&self) {
-        self.recorder.wait();
-    }
-
-    /// Like `Recorder::drain`. Fails once the output is gone.
-    pub fn drain(&mut self, sink: impl FnMut(i64, &[f32])) -> Result<()> {
-        self.refill()?;
-        self.recorder.drain(sink)
-    }
-
-    /// Whether this is still the output that Windows plays to.
-    pub fn is_default(&self) -> bool {
-        default_output()
-            .and_then(|d| id(&d))
-            .is_ok_and(|now| now == self.device)
-    }
-}
-
-impl Drop for Tap {
-    fn drop(&mut self) {
-        let _ = unsafe { self.quiet.Stop() };
-    }
-}
-
-fn id(device: &IMMDevice) -> Result<String> {
-    unsafe {
-        let text = device.GetId()?;
-        let id = String::from_utf16_lossy(text.as_wide());
-        CoTaskMemFree(Some(text.0.cast()));
-        Ok(id)
-    }
 }
 
 /// Feeds interleaved 48 kHz stereo to `sink` for `secs`; returns the number of gaps.
@@ -436,7 +160,7 @@ pub fn level(x: &[f32], hz: f64) -> f64 {
 fn capture_role(mode: &str) -> Result<()> {
     let own = thread::spawn(|| {
         init_com()?;
-        play_tone(Signal::Sine(OWN_HZ), 3.0, false)
+        play_tone(Sound::Sine(OWN_HZ), 3.0, false)
     });
     thread::sleep(Duration::from_millis(300));
     let client = match mode {
@@ -654,19 +378,15 @@ fn suite() -> Result<()> {
     Ok(())
 }
 
-pub fn init_com() -> Result<()> {
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
-}
-
 pub fn run(args: &[&str]) -> Result<()> {
     init_com()?;
     match args {
         ["tone", kind, secs] => {
             let signal = match *kind {
-                "bursts" => Signal::Bursts,
-                "noise" => Signal::Noise,
-                "other" => Signal::Sine(OWN_HZ),
-                _ => Signal::Sine(OTHER_HZ),
+                "bursts" => Sound::Bursts,
+                "noise" => Sound::Noise,
+                "other" => Sound::Sine(OWN_HZ),
+                _ => Sound::Sine(OTHER_HZ),
             };
             play_tone(signal, secs.parse().expect("bad seconds"), *kind == "muted")
         }

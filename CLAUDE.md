@@ -3,7 +3,7 @@
 Tray utility that lets one pair of headphones play the sound of two or more computers on the same network.
 
 **Platforms:** Windows 11, Windows 10 and Linux. macOS was dropped on 2026-12-24.
-**Status:** Phase 2 (secure connection), by the user's decision. Phase 1's gate is not met (dropouts on Wi-Fi, no full one-hour run). Phase 0 is still unproven on a real Linux computer and Windows 10. Do not build UI before Phase 0 passes.
+**Status:** Phase 3 (popover) has begun on Windows 11, by the user's decision. Phase 1's gate is not met (dropouts on Wi-Fi, no full one-hour run), and Phase 0 is still unproven on a real Linux computer and Windows 10. Pairing is not in the popover yet.
 
 ## Commands
 
@@ -11,6 +11,9 @@ Tray utility that lets one pair of headphones play the sound of two or more comp
 cargo clippy --all-targets
 cargo test                                               # includes 8 simulated hours, about 1 min
 cargo build --release                                          # standalone target/release/aria-cli.exe
+npm ci --prefix app                                      # once, for the app; needs Node
+cargo build --release -p aria                            # the tray app, target/release/aria.exe
+node tests/window.mjs                                    # clicks through the app, 25 s; quit Aria and keep hands off
 cargo run --release -p aria-cli -- suite                 # Windows capture tests, about 35 s
 cargo run --release -p aria-cli -- stream-suite          # streaming within one PC, about 65 s
 cargo run --release -p aria-cli -- stream-suite toggle   # only the test that starts and stops listening
@@ -20,6 +23,7 @@ cargo run --release -p aria-cli -- stream-suite settled  # delay once the buffer
 cargo run --release -p aria-cli -- stream-suite mix      # two senders at once, about 12 s
 cargo run --release -p aria-cli -- stream-suite share    # sharing all sound, within this PC; keep other apps silent
 cargo run --release -p aria-cli -- stream-suite both     # sharing and listening at once: no echo, 30 s; keep other apps silent
+cargo run --release -p aria-cli -- stream-suite app      # the app's engine without a window, 14 s; keep other apps silent
 cargo run --release -p aria-cli -- stream-suite idle     # sharing silence: packets and processor load, 25 s
 cargo run --release -p aria-cli -- switch-suite          # switching capture mode by role, about 10 s
 ```
@@ -32,6 +36,7 @@ aria-cli listen 60
 aria-cli send <listener name or address> 60
 aria-cli share <listener name or address>       # everything this computer plays, after a yes
 aria-cli both <other computer>                  # share and listen at once; run it on both
+aria-cli run                                    # everything the app does, without a window
 aria-cli find                 # computers that are listening or pairing now
 aria-cli listen 3600 0.0.0.0 target/times.txt   # also save when each packet arrived
 aria-cli replay target/times.txt                # try the current buffer on those times
@@ -52,9 +57,11 @@ If it is force-killed midway, check the Windows volume by hand.
 ## Conventions
 
 - `crates/aria-core` makes no OS calls, so everything in it can be simulated.
+- `crates/aria-engine` holds what the app does, `crates/aria-platform` capture, playback, keys and discovery. `app/` only shows it. All wording is in `app/ui/strings.ts` and `app/src/tray.rs`.
+- Playback must never move to another output because the old one disappeared. Do not use cpal's default device directly; see `player.rs`.
 - `crates/aria-net` holds the protocol. Do not invent cryptography, and never log keys or pairing digits.
-- There is no unencrypted mode; do not add one. `send` captures only its test-tone child process. Only `share` and `both` may capture everything, and only after a yes on that computer. Tests that capture everything stay on 127.0.0.1.
-- `share` and `listen` must never run at once as separate programs, or sound echoes. Keep the lock in `share::claim`. To do both, use `both`. All sharing goes through `roles::capture`.
+- There is no unencrypted mode; do not add one. `send` captures only its test-tone child process. Only `share`, `both` and the app's engine may capture everything, and only after a yes on that computer. Tests that capture everything stay on 127.0.0.1.
+- `share` and `listen` must never run at once as separate programs, or sound echoes. Keep the lock in `aria_engine::lock`. All sharing goes through `aria_platform::capture::capture`.
 - On Windows, do not add libraries that use `mio` or `tokio` networking: they crash where a VPN has hooked Winsock. See `DECISIONS.md`.
 - Names found on the network are untrusted; only the stored key says who a computer is.
 - Tests that need stored keys use their own `ARIA_PROFILE` and erase it. Never touch the user's own keys.
