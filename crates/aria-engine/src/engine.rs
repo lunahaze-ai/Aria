@@ -3,6 +3,8 @@
 //! The listener asks each computer it wants to hear. An approved listener is then called back,
 //! so sound starts only when both sides want it.
 
+mod pairing;
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -15,12 +17,14 @@ use std::time::{Duration, Instant};
 use aria_net::PublicKey;
 use aria_net::connection::Identity;
 use aria_net::link::{self, Heard, Reply, STREAMS, Server, Status, Transmitter};
+use aria_net::pairing::Door;
 use aria_platform::capture::{self, Role, Speaker};
 use aria_platform::discover::{self, Announcement, same_name};
 use aria_platform::player::{First, Health, Received};
 use aria_platform::store::{Paired, Store};
 use serde::Serialize;
 
+pub use self::pairing::{Pairing, Stage};
 use crate::lock::claim;
 use crate::sender::Sender;
 
@@ -97,7 +101,8 @@ pub struct Who {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// Never log this: while pairing, it holds the digits.
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
     /// Where remote sound plays now.
@@ -107,6 +112,7 @@ pub struct View {
     pub computers: Vec<Row>,
     pub heard_by: Option<Who>,
     pub asking: Vec<Who>,
+    pub pairing: Option<Pairing>,
     pub problem: Option<String>,
 }
 
@@ -210,6 +216,9 @@ struct Inside {
     asking: Vec<(PublicKey, SocketAddr, Instant)>,
     /// Who must not hear it for now, and until when; None is until the user says otherwise.
     refused: HashMap<PublicKey, Option<Instant>>,
+    pairing: Option<pairing::Session>,
+    /// How often pairing was started.
+    sessions: u64,
     problem: Option<String>,
 }
 
@@ -256,6 +265,7 @@ struct Shared {
     call: Condvar,
     quit: AtomicBool,
     role: Role,
+    door: Door,
     identity: Arc<Identity>,
     store: Store,
     options: Options,
@@ -306,13 +316,20 @@ impl Engine {
             call: Condvar::new(),
             quit: AtomicBool::new(false),
             role: Role::default(),
+            door: Door::new(&own_name()),
             identity: identity.clone(),
             store,
             options,
         });
         let known = shared.clone();
         let (ip, port) = (shared.options.ip, shared.options.port);
-        let mut server = Server::open(ip, port, identity, move |k| known.is_paired(k))?;
+        let mut server = Server::with_door(
+            ip,
+            port,
+            identity,
+            move |k| known.is_paired(k),
+            shared.door.clone(),
+        )?;
         let known = shared.clone();
         server.hear_only(move |k| known.lock().computer(k).is_some_and(|c| c.paired.on));
 
@@ -357,6 +374,7 @@ impl Engine {
             computers: inside.computers.iter().map(row).collect(),
             heard_by: inside.sharing.as_ref().map(who),
             asking: inside.asking.iter().map(|(key, ..)| who(key)).collect(),
+            pairing: inside.pairing.as_ref().map(|s| s.view()),
             problem: inside.problem.clone(),
         }
     }
@@ -450,6 +468,8 @@ impl Engine {
             inside.stop_sharing_with(&key);
             inside.asking.retain(|(k, ..)| *k != key);
             inside.computers.retain(|c| c.paired.key != key);
+            // Paired again, it starts afresh, and not allowed to hear anything.
+            inside.refused.remove(&key);
         });
     }
 }
@@ -557,6 +577,8 @@ fn hear(shared: &Arc<Shared>, mut server: Server) {
                 };
                 answer.give(reply);
             }
+            Heard::Pairing(pending) => pairing::called(shared, pending),
+            Heard::PairingInterrupted => pairing::call_interrupted(shared),
             Heard::Nothing => {}
         }
         if looked.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {

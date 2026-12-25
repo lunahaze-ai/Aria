@@ -213,7 +213,7 @@ pub fn receive(
             }
             // Only the app lets others ask; here nobody is told to call.
             Heard::Asked { .. } => continue,
-            Heard::Nothing => {
+            Heard::Pairing(_) | Heard::PairingInterrupted | Heard::Nothing => {
                 on_packet(connected.contains(&true), None)?;
                 continue;
             }

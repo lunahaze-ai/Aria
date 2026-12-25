@@ -3,6 +3,7 @@
 import { PRODUCT, text } from "./strings.js";
 
 type State = keyof typeof text.state;
+type Stage = keyof typeof text.pairing;
 
 interface Computer {
   id: string;
@@ -22,12 +23,20 @@ interface Who {
   name: string;
 }
 
+interface Pairing {
+  stage: Stage;
+  name: string;
+  digits: string | null;
+  found: string[];
+}
+
 interface View {
   output: string | null;
   paused: boolean;
   computers: Computer[];
   heardBy: Who | null;
   asking: Who[];
+  pairing: Pairing | null;
   problem: string | null;
 }
 
@@ -165,6 +174,44 @@ function askCard(who: Who): HTMLElement {
   return card;
 }
 
+/** A new card for each stage; only the list of computers changes within one. */
+function pairCard({ stage, name, digits }: Pairing): HTMLElement {
+  const card = make("div", "card pairing");
+  const [title, body] = text.pairing[stage](name);
+  card.append(make("h2", "", title));
+  if (digits) {
+    const number = make("p", "digits", `${digits.slice(0, 3)} ${digits.slice(3)}`);
+    number.setAttribute("role", "img"); // so that it is read digit by digit
+    number.setAttribute("aria-label", [...digits].join(" "));
+    card.append(number);
+  }
+  card.append(make("p", "", body));
+  if (stage === "looking") card.append(make("div", "found"));
+  const buttons = make("div", "buttons");
+  const ended = stage === "declined" || stage === "expired" || stage === "interrupted";
+  if (stage === "compare") buttons.append(button(text.match, "accent", () => act("digitsMatch")));
+  if (ended) buttons.append(button(text.tryAgain, "accent", () => act("pair")));
+  buttons.append(button(ended ? text.close : text.cancel, "", () => act("stopPairing")));
+  card.append(buttons);
+  return card;
+}
+
+function updatePairCard(card: HTMLElement, { found }: Pairing) {
+  const list = card.querySelector(".found");
+  if (!list) return;
+  keep(
+    list,
+    found.length ? found : [""],
+    (name) => name,
+    (name) => {
+      if (!name) return make("p", "", text.looking);
+      const row = line(name, text.connect, () => act("pairWith", name));
+      row.querySelector("button")!.setAttribute("aria-label", text.connectOne(name));
+      return row;
+    },
+  );
+}
+
 /** One sentence and one button. */
 function line(words: string, label: string, onClick: () => void): HTMLElement {
   const element = make("div", "line");
@@ -180,7 +227,8 @@ function show(view: View) {
   latest = view;
   say(output, view.output ? text.playingIn(view.output) : PRODUCT);
 
-  const alerts: { key: string; create: () => HTMLElement }[] = view.asking.map((who) => ({
+  type Alert = { key: string; create: () => HTMLElement; update?: (e: HTMLElement) => void };
+  const alerts: Alert[] = view.asking.map((who) => ({
     key: `ask ${who.id}`,
     create: () => askCard(who),
   }));
@@ -192,10 +240,23 @@ function show(view: View) {
     const words = view.problem;
     alerts.push({ key: `problem ${words}`, create: () => make("p", "problem", words) });
   }
-  if (!view.computers.length && !view.problem) {
-    alerts.push({ key: "none", create: () => make("p", "", text.none) });
+  const { pairing } = view;
+  if (pairing) {
+    alerts.push({
+      key: `pair ${pairing.stage} ${pairing.name}`,
+      create: () => pairCard(pairing),
+      update: (card) => updatePairCard(card, pairing),
+    });
+  } else if (!view.computers.length && !view.problem) {
+    const create = () => line(text.none, text.pair, () => act("pair"));
+    alerts.push({ key: "none", create });
   }
-  keep(byId("alerts"), alerts, (a) => a.key, (a) => a.create());
+  const pairingHadFocus = document.activeElement?.closest(".pairing");
+  keep(byId("alerts"), alerts, (a) => a.key, (a) => a.create(), (e, a) => a.update?.(e));
+  // The next card takes over the focus, on the button that does no harm.
+  if (pairingHadFocus && !pairingHadFocus.isConnected) {
+    document.querySelector<HTMLElement>(".pairing .buttons button:last-child")?.focus();
+  }
   keep(byId("computers"), view.computers, (c) => c.id, computerRow, updateComputer);
 
   const stopped = view.computers.filter((c) => c.stopped);
@@ -221,6 +282,7 @@ function showMenu(view: View) {
   const entries = [
     ...(view.computers.length ? ["title"] : []),
     ...view.computers.map((c) => c.id),
+    ...(view.computers.length && !view.pairing ? ["pair"] : []),
     "quit",
   ];
   const find = (id: string) => view.computers.find((c) => c.id === id);
@@ -232,6 +294,12 @@ function showMenu(view: View) {
     (id) => {
       const c = find(id);
       if (id === "title") return make("h2", "", text.mayHear);
+      if (id === "pair") {
+        return button(text.pair, "plain", () => {
+          act("pair");
+          openMenu(false);
+        });
+      }
       if (!c) return button(text.quit, "plain", () => void core.invoke("quit"));
       const row = make("div", "line");
       if (id === removing) {

@@ -44,6 +44,8 @@ h2 { font-size: 0.875rem; font-weight: 600; }
 
 .card { padding: 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--card); }
 .card p { margin: 4px 0 10px; color: var(--quiet); }
+.card .digits { margin: 6px 0; color: var(--text); font-size: 1.75rem; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: 0.08em; text-align: center; }
+.card .line { margin-bottom: 8px; }
 .buttons { display: flex; gap: 8px; }
 .buttons button { flex: 1; }
 .line { display: flex; align-items: center; gap: 8px; min-height: 36px; }
@@ -110,7 +112,7 @@ footer { display: flex; justify-content: space-between; margin: 6px -8px 0; padd
 footer button { color: var(--quiet); }
 footer button[aria-expanded="true"] { color: var(--text); font-weight: 600; }
 #menu { padding: 6px 0; }
-#menu > .plain { margin-left: -12px; }
+#menu > .plain { display: block; margin-left: -12px; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 @media (forced-colors: active) {

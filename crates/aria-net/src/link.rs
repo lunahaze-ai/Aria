@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::connection::{Connection, Identity, PATIENCE};
 use crate::media::{self, Opener, Packet, SAMPLES, Sealer};
 use crate::message::Message;
-use crate::pairing::{Incoming, accept};
+use crate::pairing::{Door, EXPIRY, Incoming, Pending, accept};
 use crate::{Error, PublicKey};
 
 /// Computers that can be heard at once.
@@ -49,6 +49,8 @@ enum Event {
     End {
         connection: usize,
     },
+    Pairing(Pending),
+    Interrupted,
 }
 
 struct Stream {
@@ -103,6 +105,10 @@ pub enum Heard {
         address: SocketAddr,
         answer: Answer,
     },
+    /// Someone got through the `Door`. Show the digits and ask.
+    Pairing(Pending),
+    /// Someone got through the `Door`, and pairing then broke off. The door is closed.
+    PairingInterrupted,
     /// Nothing for a while, or only packets that were refused.
     Nothing,
 }
@@ -129,9 +135,31 @@ impl Server {
         identity: Arc<Identity>,
         is_paired: impl Fn(&PublicKey) -> bool + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let tcp = TcpListener::bind((ip, port))?;
-        let address = tcp.local_addr()?;
-        let udp = UdpSocket::bind(address)?;
+        Self::with_door(ip, port, identity, is_paired, Door::default())
+    }
+
+    /// Also lets new computers pair while `door` is open.
+    pub fn with_door(
+        ip: IpAddr,
+        port: u16,
+        identity: Arc<Identity>,
+        is_paired: impl Fn(&PublicKey) -> bool + Send + Sync + 'static,
+        door: Door,
+    ) -> Result<Self, Error> {
+        let bind = || {
+            let tcp = TcpListener::bind((ip, port))?;
+            let address = tcp.local_addr()?;
+            Ok::<_, Error>((tcp, address, UdpSocket::bind(address)?))
+        };
+        let mut bound = bind();
+        // Tests let the system choose a TCP port, whose number may be reserved for UDP.
+        for _ in 0..200 {
+            if port != 0 || bound.is_ok() {
+                break;
+            }
+            bound = bind();
+        }
+        let (tcp, address, udp) = bound?;
         udp.set_read_timeout(Some(TICK))?;
         let (sender, events) = mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -140,7 +168,15 @@ impl Server {
         let serving = Arc::new(AtomicUsize::new(0));
         let count = serving.clone();
         thread::spawn(move || {
-            answer_calls(tcp, identity, Arc::new(is_paired), sender, stop, count)
+            answer_calls(
+                tcp,
+                identity,
+                Arc::new(is_paired),
+                door,
+                sender,
+                stop,
+                count,
+            )
         });
         Ok(Self {
             udp,
@@ -257,6 +293,8 @@ impl Server {
                 address,
                 answer: Answer(answer),
             },
+            Event::Pairing(pending) => Heard::Pairing(pending),
+            Event::Interrupted => Heard::PairingInterrupted,
             Event::End { connection } => {
                 for (channel, s) in self.streams.iter_mut().enumerate() {
                     if let Some(s) = s.as_mut().filter(|s| s.connection == connection) {
@@ -291,6 +329,7 @@ fn answer_calls(
     tcp: TcpListener,
     identity: Arc<Identity>,
     is_paired: Arc<Trust>,
+    door: Door,
     events: mpsc::Sender<Event>,
     [closed, silently]: [Arc<AtomicBool>; 2],
     serving: Arc<AtomicUsize>,
@@ -309,17 +348,27 @@ fn answer_calls(
             proving.fetch_sub(1, SeqCst);
             continue;
         }
-        let (identity, is_paired) = (identity.clone(), is_paired.clone());
+        let (identity, is_paired, door) = (identity.clone(), is_paired.clone(), door.clone());
         let (events, closed, proving) = (events.clone(), closed.clone(), proving.clone());
         let (silently, serving) = (silently.clone(), serving.clone());
         thread::spawn(move || {
-            let accepted = accept(stream, &identity, "", &*is_paired, None);
+            let pairing = || door.take().then_some(EXPIRY);
+            let accepted = accept(stream, &identity, door.name(), &*is_paired, pairing);
             proving.fetch_sub(1, SeqCst);
-            if let Ok(Incoming::Connected(c)) = accepted {
-                serving.fetch_add(1, SeqCst);
-                serve(c, connection, &events, [&closed, &silently]);
-                serving.fetch_sub(1, SeqCst);
-                let _ = events.send(Event::End { connection });
+            match accepted {
+                Ok(Incoming::Connected(c)) => {
+                    serving.fetch_add(1, SeqCst);
+                    serve(c, connection, &events, [&closed, &silently]);
+                    serving.fetch_sub(1, SeqCst);
+                    let _ = events.send(Event::End { connection });
+                }
+                Ok(Incoming::Pairing(pending)) => {
+                    let _ = events.send(Event::Pairing(pending));
+                }
+                Err(Error::Interrupted) => {
+                    let _ = events.send(Event::Interrupted);
+                }
+                Err(_) => {}
             }
         });
     }

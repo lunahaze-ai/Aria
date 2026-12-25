@@ -35,7 +35,7 @@ const USAGE: &str = "usage:
   aria-cli run [local ip] [port] [name=address:port]...   Windows: everything the app does, without a window
   aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|both|app|idle]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share|both|app|pair|idle]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;

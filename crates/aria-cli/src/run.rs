@@ -5,12 +5,11 @@ use std::io::BufRead;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use aria_engine::engine::{Engine, Options, View};
+use aria_engine::engine::{Engine, Options, Stage, View};
 
 use crate::keys::PROFILE;
 
-const HELP: &str =
-    "commands: hear N, mute N, volume N percent, allow N, deny N, notnow N, stop, play, quit";
+const HELP: &str = "commands: hear N, mute N, volume N percent, allow N, deny N, notnow N, stop, play, forget N, pair, connect NAME, match, cancel, quit";
 
 pub fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let places = args.iter().skip(2).map(|a| {
@@ -68,6 +67,11 @@ fn obey(engine: &Engine, view: &View, line: &str) -> Option<()> {
         "notnow" => engine.not_now(id()?),
         "stop" => engine.stop_sharing(),
         "play" => engine.play_here(),
+        "forget" => engine.forget(id()?),
+        "pair" => engine.pair(),
+        "connect" => engine.pair_with(&words[1..].join(" ")),
+        "match" => engine.digits_match(),
+        "cancel" => engine.stop_pairing(),
         _ => return None,
     }
     Some(())
@@ -87,6 +91,15 @@ fn describe(v: &View) -> String {
     }
     for who in &v.asking {
         out += &format!("; {} asks to hear this computer", who.name);
+    }
+    if let Some(p) = &v.pairing {
+        out += &format!("; pairing: {:?} {}", p.stage, p.name);
+        if let Some(digits) = &p.digits {
+            out += &format!(" {digits}");
+        }
+        if p.stage == Stage::Looking {
+            out += &format!("found {:?}", p.found);
+        }
     }
     if let Some(p) = &v.problem {
         out += &format!("; problem: {p}");

@@ -234,6 +234,30 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-24: Pairing in the app
+
+**How it works:** both users choose "Connect a computer". Each then sees the other in a list, and one of them chooses Connect. Both screens show six digits, and both users confirm. The one who chose Connect then asks to hear the other, where the user still has to choose Allow.
+
+**Why both have to start it.** The brief shows the request on the other computer without anyone starting it there. But an app that always answers would let someone in the middle try again and again until the digits happen to match. So a computer can be paired only for two minutes after its user asks for it, and only one attempt per press gets as far as the digits (`Door`). That holds for calls going out as well as coming in. If an attempt breaks off after the digits could be known, pairing stays off until the user presses again.
+
+- This replaces the brief's limit on repeated requests and its "Block after two refusals": nobody can make a request appear uninvited.
+- A stranger on the network can still interrupt pairing, but gets one guess in a million each time the user starts it.
+- An attempt that ends before the random numbers are exchanged has given nothing away. So Aria keeps calling until the other user has pressed "Connect a computer" too.
+- If both users choose Connect at once, uneven pauses let one of the two calls through.
+- A "no" or a cancel shows on the other computer at once, also after a yes. If one user cancels at the very moment the other confirms, only one side may remember the other. That allows nothing, because hearing needs its own yes.
+- Removing a computer also forgets an earlier "Stop" or "Not now". Before, a computer paired again was refused without a word.
+- The digits are shown on screen and never written to a log.
+
+**Evidence, on this PC**
+- `node tests/window.mjs`: 59 checks through the real window, with a stand-in as the other computer. They cover both directions, cancelling on either side, trying again, and an attacker who hangs up after seeing the digits.
+- `stream-suite pair`: two copies of the engine called each other at the same moment 5 times. Each time both showed the same digits, after 1.0 to 1.6 s, and there was one pairing.
+- `aria-net` tests: one attempt per opening, incoming and outgoing.
+- The real network search finds this PC, and the app leaves it out of its own list.
+
+**Not tested:** two real computers, the network search finding a second one in the app, Narrator reading the digits.
+
+**Not done yet:** "Connect by address" for networks that block the search. `aria-cli pair <address>`, with the app closed, still does that.
+
 ## 2026-12-24: The tray app, first version, for Windows 11
 
 **Decision, by the user:** start the app on Windows 11 although Phase 0 is unproven on a real Linux computer and on Windows 10.
@@ -260,7 +284,7 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - `stream-suite app`: asked twice and told to wait, nothing sent before Allow, no echo of the tone that was already playing, stopped and quit when told to.
 - Idle with the popover closed: Aria 0.2% of a core, 0.6% with Windows' web view, 147 MB in all. The goal is 0.5%.
 
-**Not done yet:** pairing in the popover (use `aria-cli pair`, with the app closed), "Connect by address", "Also play sound here", open at login, notifications for requests, an installer.
+**Not done yet:** "Connect by address", "Also play sound here", open at login, notifications for requests, an installer.
 
 **Not tested:** two real computers, really unplugging or switching headphones (only the decisions are tested), Windows Firewall's question for `aria.exe`, Narrator, high contrast, clicking the real tray icon, a second screen.
 
@@ -309,6 +333,8 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 **Not tested:** two real computers, and whether Wi-Fi power saving delays the first packet after a pause. The listener's own load while idle was not measured.
 
 ## Open: programs that hang or fail with the VPN connected
+
+- Once, all eight `links` tests failed together with Windows error 10013. They let Windows choose a TCP port and then use the same number for UDP, which Windows can refuse. They now try another port. The app uses the fixed port 47800, and `netsh int ipv4 show excludedportrange` lists what is reserved.
 
 Seen while testing on this PC with Astrill connected. The code in `aria-net` had not changed.
 - Three test programs hung while exiting; two of them were seen to have passed all their tests first. In the one examined, only the main thread was left, no connection was open, and Astrill's `ASProxy64.dll` was loaded. Windows would not end it. The VPN is suspected, not confirmed. `aria-cli` was not seen to do this.

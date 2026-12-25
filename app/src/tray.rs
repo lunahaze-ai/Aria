@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use aria_engine::engine::{State, View};
+use aria_engine::engine::{Stage, State, View};
 use tauri::image::Image;
 use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -155,6 +155,11 @@ pub fn update(app: &AppHandle, view: &View) {
     if let Some(who) = view.asking.first() {
         words.push(format!("{} asks to hear this computer", who.name));
     }
+    let compare = view.pairing.as_ref();
+    let compare = compare.filter(|p| p.stage == Stage::Compare);
+    if let Some(other) = compare {
+        words.push(format!("Compare the numbers to connect {}", other.name));
+    }
     if view.paused {
         words.push("Paused: headphones disconnected".into());
     }
@@ -164,7 +169,8 @@ pub fn update(app: &AppHandle, view: &View) {
     if let Some(who) = &view.heard_by {
         words.push(format!("{} is hearing this computer", who.name));
     }
-    let needs_user = !view.asking.is_empty() || view.paused || view.problem.is_some();
+    let needs_user =
+        !view.asking.is_empty() || compare.is_some() || view.paused || view.problem.is_some();
     let kind = match (needs_user, words.len()) {
         (true, _) => 2,
         (false, 2..) => 1,

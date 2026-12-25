@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use aria_core::{FRAMES, SAMPLES};
 use aria_net::connection::Identity;
 use aria_net::link::{self, Heard, Reply, Server, Status, Transmitter};
+use aria_net::pairing::{self, Door, EXPIRY, Pending, request};
 use aria_platform::store::{Paired, Store};
 use windows::Win32::Media::Audio::IAudioClient;
 use windows::Win32::Media::Audio::{
@@ -280,7 +281,7 @@ impl Drop for TestKeys {
     }
 }
 
-/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix", "share", "both", "app" or "idle".
+/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix", "share", "both", "app", "pair" or "idle".
 pub fn suite(only: Option<&str>) -> Outcome {
     let wanted = |name| only.is_none_or(|o| o == name);
     if wanted("tone") {
@@ -315,6 +316,9 @@ pub fn suite(only: Option<&str>) -> Outcome {
     }
     if wanted("app") {
         app_test()?;
+    }
+    if wanted("pair") {
+        pair_test()?;
     }
     if only == Some("idle") {
         idle_test()?;
@@ -751,21 +755,47 @@ fn send_tone(to: std::net::SocketAddr, me: Arc<Identity>) -> Result<(), String> 
 }
 
 /// The other computer for `tests/window.mjs`, on port 47,801 of this one, with throwaway keys.
-/// Lets the app hear a tone. Typing "ask" asks to hear the app; the end of the input ends it.
+/// Lets the app hear a tone, and obeys what is typed until the input ends:
+/// "ask" to hear the app, "door" to be paired with, "call" to pair with the app, "match" or "no"
+/// about the digits, "peek" to hang up once the digits could be known.
 pub fn peer() -> Outcome {
     let keys = TestKeys::new()?;
     let app = *keys.0[0].identity()?.public();
     let me = Arc::new(keys.0[1].identity()?);
     let here = std::net::Ipv4Addr::LOCALHOST;
     let (own, to) = (crate::PORT + 1, (here, crate::PORT).into());
-    let mut server = Server::open(here.into(), own, me.clone(), move |k| *k == app)?;
+    let door = Door::new(TEST_KEYS[1]);
+    let known = move |k: &aria_net::PublicKey| *k == app;
+    let mut server = Server::with_door(here.into(), own, me.clone(), known, door.clone())?;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (ending, asker) = (done.clone(), me.clone());
+    let (compare, comparing) = std::sync::mpsc::channel::<Pending>();
+    let called = compare.clone();
     thread::spawn(move || {
+        let show = |p: Pending| {
+            println!("digits {}", p.digits());
+            let _ = called.send(p);
+        };
+        let dial = || std::net::TcpStream::connect(to).map_err(aria_net::Error::from);
         for line in std::io::stdin().lines().map_while(Result::ok) {
-            if line == "ask" {
-                let reply = link::ask(to, &asker, |k| *k == app, own);
-                println!("asked: {reply:?}");
+            match line.as_str() {
+                "ask" => println!("asked: {:?}", link::ask(to, &asker, |k| *k == app, own)),
+                "door" => door.open(),
+                "call" => match dial().and_then(|s| request(s, &asker, TEST_KEYS[1], EXPIRY)) {
+                    Ok(p) => show(p),
+                    Err(e) => println!("called: {e:?}"),
+                },
+                "peek" => {
+                    let saw = dial().and_then(|s| pairing::peek(s, &asker, true));
+                    println!("peeked: {}", saw.unwrap_or(false));
+                }
+                "match" | "no" => {
+                    if let Ok(p) = comparing.recv() {
+                        let result = p.answer(line == "match").map(|k| k == app);
+                        println!("paired: {result:?}");
+                    }
+                }
+                _ => println!("what?"),
             }
         }
         ending.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -781,9 +811,137 @@ pub fn peer() -> Outcome {
             }
             Heard::Joined { .. } => println!("hearing the app"),
             Heard::Left { .. } => println!("the app stopped"),
+            Heard::Pairing(p) => {
+                println!("digits {}", p.digits());
+                let _ = compare.send(p);
+            }
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// One of two copies of the app's engine, without a window.
+struct Aria {
+    child: Killed,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<String>,
+    last: String,
+}
+
+impl Aria {
+    fn start(who: usize, port: u16, other: u16) -> Result<Self, Box<dyn Error>> {
+        // With a temporary folder of its own, since only one copy may normally run.
+        let temp = std::env::temp_dir().join(format!("aria-test-{who}"));
+        std::fs::create_dir_all(&temp)?;
+        let place = format!("other=127.0.0.1:{other}");
+        let mut child = win::me(&["run", "127.0.0.1", &port.to_string(), &place])
+            .env(PROFILE, TEST_KEYS[who])
+            .env("TMP", &temp)
+            .env("TEMP", &temp)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let (send, lines) = std::sync::mpsc::channel();
+        let stdout = std::io::BufReader::new(stdout.ok_or("no output")?);
+        thread::spawn(move || {
+            for line in std::io::BufRead::lines(stdout).map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+        Ok(Self {
+            child: Killed(child),
+            stdin: stdin.ok_or("no input")?,
+            lines,
+            last: String::new(),
+        })
+    }
+
+    fn say(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.stdin, "{line}")
+    }
+
+    /// Waits until the engine reports something that contains `words`, and returns it.
+    fn until(&mut self, words: &str) -> Result<String, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !self.last.contains(words) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(left);
+            self.last = line.map_err(|_| format!("no \"{words}\" after: {}", self.last))?;
+        }
+        Ok(self.last.clone())
+    }
+}
+
+/// Both users pick each other's computer at the same moment, which must still give one pairing.
+/// Nothing is played or shared.
+fn pair_test() -> Outcome {
+    println!("[11] pair: two copies of the app call each other at the same moment");
+    let keys = TestKeys::new()?;
+    for i in [0, 1] {
+        for p in keys.0[i].paired()? {
+            keys.0[i].forget(&p.key)?;
+        }
+    }
+    let ports = [crate::PORT, crate::PORT + 1];
+    let mut both = [
+        Aria::start(0, ports[0], ports[1])?,
+        Aria::start(1, ports[1], ports[0])?,
+    ];
+    for round in 1..=5 {
+        for a in &mut both {
+            a.until("not playing")?;
+            a.say("pair")?;
+        }
+        for a in &mut both {
+            a.until("found [\"other\"]")?;
+        }
+        let start = Instant::now();
+        for a in &mut both {
+            a.say("connect other")?;
+        }
+        let mut digits = Vec::new();
+        for a in &mut both {
+            let line = a.until("Compare")?;
+            digits.extend(line.split_whitespace().last().map(String::from));
+        }
+        let took = start.elapsed().as_secs_f64();
+        let same = digits[0] == digits[1] && digits[0].len() == 6;
+        println!("  round {round}: same digits: {same}, after {took:.1} s");
+        if !same {
+            return Err("the digits differ".into());
+        }
+        for a in &mut both {
+            a.say("match")?;
+        }
+        for a in &mut both {
+            a.until("; 1 ")?; // the computer is now listed
+        }
+        for (i, store) in keys.0[..2].iter().enumerate() {
+            let all = store.paired()?;
+            let right = all.len() == 1 && all[0].key == *keys.0[1 - i].identity()?.public();
+            if !right || all[0].allowed {
+                return Err(format!("computer {i} remembered the wrong thing").into());
+            }
+        }
+        // Exactly the one whose call got through hears the other.
+        let on = keys.0[..2].iter().map(|s| Ok(s.paired()?[0].on));
+        let on = on.collect::<Result<Vec<bool>, Box<dyn Error>>>()?;
+        if on[0] == on[1] {
+            return Err(format!("switched on: {on:?}").into());
+        }
+        for a in &mut both {
+            a.say("forget 1")?;
+            a.last.clear();
+        }
+    }
+    for a in &mut both {
+        a.say("quit")?;
+        a.until("stopped")?;
+        a.child.0.wait()?;
+    }
+    println!("=> PASS\n");
     Ok(())
 }
 

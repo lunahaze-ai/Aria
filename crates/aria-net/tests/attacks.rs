@@ -42,7 +42,7 @@ impl Rng {
 fn start(caller: &Identity, other: &Identity, expiry: Duration) -> (Pending, Pending) {
     let (a, b) = wire();
     thread::scope(|s| {
-        let other = s.spawn(|| accept(b, other, "Other", |_| false, Some(expiry)).unwrap());
+        let other = s.spawn(|| accept(b, other, "Other", |_| false, || Some(expiry)).unwrap());
         let p = request(a, caller, "Caller\u{202e}\n", expiry).unwrap();
         let Incoming::Pairing(q) = other.join().unwrap() else {
             panic!("not pairing")
@@ -59,7 +59,7 @@ fn both(p: Pending, q: Pending, yes: [bool; 2]) -> [Result<PublicKey, Error>; 2]
 fn connected(a: &Identity, b: &Identity) -> (Connection, Connection) {
     let (x, y) = wire();
     thread::scope(|s| {
-        let other = s.spawn(|| accept(y, b, "", |k| k == a.public(), None).unwrap());
+        let other = s.spawn(|| accept(y, b, "", |k| k == a.public(), || None).unwrap());
         let c = Connection::open(x, a, |k| k == b.public()).unwrap();
         let Incoming::Connected(d) = other.join().unwrap() else {
             panic!("not connected")
@@ -134,7 +134,7 @@ fn strangers_are_refused() {
     let try_open = |who: &Identity, expected: &PublicKey| {
         let (x, y) = wire();
         thread::scope(|s| {
-            let other = s.spawn(|| accept(y, &b, "", |k| k == a.public(), None).is_ok());
+            let other = s.spawn(|| accept(y, &b, "", |k| k == a.public(), || None).is_ok());
             let opened = Connection::open(x, who, |k| k == expected).err();
             (opened, other.join().unwrap())
         })
@@ -148,14 +148,14 @@ fn strangers_are_refused() {
     // Pairing while it is switched off, even by a paired computer.
     let (x, y) = wire();
     thread::scope(|s| {
-        let other = s.spawn(|| accept(y, &b, "", |_| true, None).is_err());
+        let other = s.spawn(|| accept(y, &b, "", |_| true, || None).is_err());
         assert!(matches!(request(x, &a, "", EXPIRY), Err(Error::NotTrusted)));
         assert!(other.join().unwrap());
     });
     // Calling oneself.
     let (x, y) = wire();
     thread::scope(|s| {
-        s.spawn(|| accept(y, &a, "", |_| true, None).is_err());
+        s.spawn(|| accept(y, &a, "", |_| true, || None).is_err());
         assert!(Connection::open(x, &a, |_| true).is_err());
     });
 }
@@ -200,7 +200,7 @@ fn any_changed_byte_on_the_control_connection_is_noticed() {
                         thread::sleep(Duration::from_millis(100));
                         Ok::<_, Error>(())
                     });
-                    let heard = match accept(y, b, "", |k| k == a.public(), None) {
+                    let heard = match accept(y, b, "", |k| k == a.public(), || None) {
                         Ok(Incoming::Connected(mut c)) => {
                             c.receive(Duration::from_millis(500)).is_ok()
                         }
@@ -231,7 +231,7 @@ fn junk_on_the_control_port_is_harmless() {
         }
         let _ = x.write_all(&junk);
         let _ = x.shutdown(Shutdown::Write);
-        assert!(accept(y, &me, "", |_| true, Some(EXPIRY)).is_err());
+        assert!(accept(y, &me, "", |_| true, || Some(EXPIRY)).is_err());
     }
 }
 
@@ -239,7 +239,7 @@ fn junk_on_the_control_port_is_harmless() {
 fn a_caller_that_says_nothing_is_dropped() {
     let (_x, y) = wire();
     let start = Instant::now();
-    let result = accept(y, &new(), "", |_| true, Some(EXPIRY));
+    let result = accept(y, &new(), "", |_| true, || Some(EXPIRY));
     assert!(matches!(result, Err(Error::TimedOut)));
     assert!(start.elapsed() < Duration::from_secs(7));
 }

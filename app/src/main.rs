@@ -90,6 +90,10 @@ fn act(aria: State<Aria>, action: &str, id: &str, value: u8) {
         "stop" => engine.stop_sharing(),
         "playHere" => engine.play_here(),
         "forget" => engine.forget(id),
+        "pair" => engine.pair(),
+        "pairWith" => engine.pair_with(id), // the name it announces
+        "digitsMatch" => engine.digits_match(),
+        "stopPairing" => engine.stop_pairing(),
         _ => {}
     }
 }
@@ -173,7 +177,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::Focused(false) => tray::hide(window.app_handle()),
+            // Tests keep it open, so that they do not need the screen for themselves.
+            tauri::WindowEvent::Focused(false) if std::env::var_os("ARIA_STAY_OPEN").is_none() => {
+                tray::hide(window.app_handle());
+            }
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close(); // Alt+F4 closes the popover, not Aria
                 tray::hide(window.app_handle());

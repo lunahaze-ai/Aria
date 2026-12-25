@@ -1,13 +1,14 @@
 //! Lasting links over real sockets within this computer, without any sound hardware.
 
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aria_net::connection::Identity;
+use aria_net::connection::{Identity, PATIENCE};
 use aria_net::link::{Heard, Reply, STREAMS, Server, Status, Transmitter, ask};
 use aria_net::media::SAMPLES;
+use aria_net::pairing::{Door, EXPIRY, Pending, peek, request};
 use aria_net::{Error, PublicKey};
 
 const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -223,5 +224,76 @@ fn unwanted_sound_is_refused_and_a_dismissed_computer_leaves() {
     while !matches!(link.status(), Some(Status::Ended(Error::Closed))) {
         assert!(start.elapsed() < Duration::from_secs(3), "was not told");
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the server reports about pairing, if anything.
+fn pairing(server: &mut Server) -> Option<Result<Pending, ()>> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        match server.receive() {
+            Heard::Pairing(p) => return Some(Ok(p)),
+            Heard::PairingInterrupted => return Some(Err(())),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn start_pairing(to: SocketAddr, me: &Identity) -> Result<Pending, Error> {
+    request(TcpStream::connect(to).unwrap(), me, "Caller", EXPIRY)
+}
+
+#[test]
+fn each_opening_of_the_door_lets_one_attempt_through() {
+    let (me, caller) = (new(), new());
+    let door = Door::new("Listener");
+    let mut server = Server::with_door(HERE, 0, me.clone(), |_| false, door.clone()).unwrap();
+    let to = server.address();
+    let peek_at_digits = || peek(TcpStream::connect(to).unwrap(), &caller, true).unwrap();
+    let refused = || matches!(start_pairing(to, &caller), Err(Error::NotTrusted));
+
+    // Closed until the user starts pairing.
+    assert!(refused());
+    door.open();
+    // Someone who leaves before the random numbers has learned nothing and costs nothing.
+    drop(TcpStream::connect(to).unwrap());
+    peek(TcpStream::connect(to).unwrap(), &caller, false).unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    let mut p = start_pairing(to, &caller).unwrap();
+    let mut q = pairing(&mut server).unwrap().unwrap();
+    assert_eq!((p.digits(), p.name()), (q.digits(), "Listener"));
+    assert!(refused(), "a second one while the digits are on screen");
+    p.say(true).unwrap();
+    assert!(p.outcome(Duration::from_millis(50)).unwrap().is_none());
+    assert!(q.outcome(Duration::from_millis(50)).unwrap().is_none());
+    q.say(true).unwrap();
+    assert_eq!(q.outcome(PATIENCE).unwrap(), Some(*caller.public()));
+    assert_eq!(p.outcome(PATIENCE).unwrap(), Some(*me.public()));
+    assert!(refused(), "once paired");
+
+    // One look at the digits is all anyone gets.
+    door.open();
+    assert!(peek_at_digits());
+    assert!(matches!(pairing(&mut server), Some(Err(()))));
+    assert!(!peek_at_digits() && refused());
+}
+
+#[test]
+fn a_no_is_noticed_while_the_digits_are_on_screen() {
+    let (me, caller) = (new(), new());
+    let door = Door::new("Listener");
+    let mut server = Server::with_door(HERE, 0, me.clone(), |_| false, door.clone()).unwrap();
+    for change_of_mind in [false, true] {
+        door.open();
+        let mut p = start_pairing(server.address(), &caller).unwrap();
+        let mut q = pairing(&mut server).unwrap().unwrap();
+        if change_of_mind {
+            p.say(true).unwrap();
+            assert!(q.outcome(Duration::from_millis(50)).unwrap().is_none());
+        }
+        assert!(matches!(p.say(false), Err(Error::Declined)));
+        assert!(matches!(q.outcome(PATIENCE), Err(Error::Declined)));
     }
 }

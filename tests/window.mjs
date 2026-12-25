@@ -3,8 +3,7 @@
 //   cargo build --release && cargo build --release -p aria
 //   node tests/window.mjs [folder for pictures]
 //
-// Quit Aria first, and leave mouse and keyboard alone for half a minute: the popover closes when
-// another window is used. It uses throwaway keys, stays on 127.0.0.1 and plays a quiet tone.
+// Quit Aria first. The popover stays open during the test, also when another window is used. It uses throwaway keys, stays on 127.0.0.1 and plays a quiet tone.
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,6 +72,7 @@ const env = {
   ...process.env,
   ARIA_PROFILE: "test listener",
   ARIA_IP: "127.0.0.1",
+  ARIA_STAY_OPEN: "1",
   ARIA_PLACE: "test sender 1=127.0.0.1:47801",
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG}`,
 };
@@ -80,12 +80,9 @@ const app = spawn("target/release/aria.exe", [], { env });
 app.stderr.on("data", (d) => console.log("app:", String(d).trim()));
 const exited = new Promise((done) => app.on("exit", (code) => done(code)));
 
-let lostFocus = async () => "";
 try {
   const page = await attach();
-  lostFocus = () => page.run("window.lostFocus ?? ''");
   const text = () => page.run("document.body.innerText");
-  await page.run(`addEventListener("blur", () => (window.lostFocus = new Date().toISOString()))`);
   const shows = (words, yes = true) => async () => {
     const all = await text();
     return all.includes(words) === yes || all;
@@ -159,10 +156,99 @@ try {
   await click("Remove");
   await until("and then removes", shows("test sender 2", false));
 
+  // Pairing: this side calls, then it is called.
+  const say = (line) => cli.stdin.write(`${line}\n`);
+  const heard = (line, from = 0) => async () => said.slice(from).includes(line) || said.slice(from);
+  const shown = () => page.run("document.querySelector('.digits')?.textContent.replace(' ', '') ?? ''");
+  const sameDigits = (from) => async () => {
+    const there = said.slice(from).find((l) => l.startsWith("digits "))?.slice(7);
+    const here = await shown();
+    return (/^\d{6}$/.test(there ?? "") && here === there) || { here, there };
+  };
+  const removeIt = async () => {
+    if (await page.run("document.getElementById('menu').hidden")) await click("More options");
+    await until("removing it", async () => (await page.run(`!!${label("Remove test sender 1")}`)) || "no button");
+    await click("Remove test sender 1");
+    await click("Remove");
+    await until("leaves nobody", shows("No paired computers yet"));
+  };
+  let mark = said.length;
+  const since = () => (mark = said.length);
+
+  await removeIt();
+  say("call");
+  await until("nobody can pair before the user wants to", heard("called: NotTrusted", mark));
+  await click("Connect a computer");
+  await until("the other computer is listed", async () => (await page.run(`!!${label("Connect test sender 1")}`)) || text());
+  await picture("6-found");
+  await page.run(`${label("Connect test sender 1")}.focus()`);
+  await click("Connect test sender 1");
+  await until("it waits until pairing is started there", shows("Connecting to test sender 1"));
+  check("and shows no number yet", (await shown()) === "", await shown());
+  const focused = await page.run("document.activeElement.textContent");
+  check("Cancel now has the focus", focused === "Cancel", focused);
+  await sleep(1000);
+  since();
+  say("door");
+  await until("both show the same number", sameDigits(mark));
+  await picture("7-digits");
+  say("match");
+  await sleep(500);
+  check("one yes is not enough", (await shown()) !== "" && !said.slice(mark).some((l) => l.startsWith("paired")), said);
+  await click("They match");
+  await until("both say yes: paired", heard("paired: Ok(true)", mark));
+  await until("and whoever chose Connect asks to hear the other", heard("the app wants to hear this", mark));
+  await until("and plays it", async () => /\d+ ms delay/.test(await text()) || text());
+  await until("which is switched on", async () =>
+    (await page.run(`${label("Hear test sender 1")}.ariaChecked`)) === "true" || text());
+
+  await removeIt();
+  await until("removing it ends its sound", async () => said.slice(mark).includes("tone ended: Ok(())") || said);
+  await click("Connect a computer");
+  since();
+  say("call");
+  await until("called by the other: the same number", sameDigits(mark));
+  await click("Cancel");
+  say("match");
+  await until("Cancel is a no", async () => said.slice(mark).some((l) => l.startsWith("paired: Err")) || said);
+  await until("and nobody is paired", shows("No paired computers yet"));
+
+  await click("Connect a computer");
+  since();
+  say("call");
+  await until("again a number", sameDigits(mark));
+  say("no");
+  await until("a no there is shown here at once", shows("It was cancelled on test sender 1."));
+  await picture("8-declined");
+  await click("Try again");
+  await until("trying again", shows("On the other computer"));
+  since();
+  say("peek");
+  await until("hanging up to see other digits", heard("peeked: true", mark));
+  await until("ends pairing", shows("The connection broke off."));
+  say("call");
+  await until("and gets no second go", heard("called: NotTrusted", mark));
+
+  await click("Try again");
+  await until("trying again", shows("On the other computer"));
+  since();
+  say("call");
+  await until("a new number", sameDigits(mark));
+  await click("They match");
+  await until("waits for the other side", shows("Waiting for test sender 1"));
+  say("match");
+  await until("paired again", heard("paired: Ok(true)", mark));
+  await until("and listed", async () => (await page.run(`!!${label("Hear test sender 1")}`)) || text());
+  const on = await page.run(`${label("Hear test sender 1")}.ariaChecked`);
+  check("but switched off, as the other one asked", on === "false", on);
+  say("ask");
+  await until("being paired does not allow hearing", shows("Let test sender 1 hear this computer?"));
+  check("so nothing is shared", !said.slice(mark).includes("hearing the app"), said);
+
   for (const scheme of ["light", "dark"]) {
     const features = [{ name: "prefers-color-scheme", value: scheme }];
     await page.send("Emulation.setEmulatedMedia", { features });
-    await picture(`6-${scheme}`);
+    await picture(`9-${scheme}`);
   }
   const small = await page.run(`[...document.querySelectorAll("button, input")]
     .filter((b) => b.offsetParent && b.offsetHeight < 28).map((b) => b.outerHTML)`);
@@ -177,8 +263,6 @@ try {
   const ended = await Promise.race([exited, sleep(8000).then(() => "still running")]);
   check(`it quits (${Date.now() - before} ms)`, ended === 0, ended);
 } catch (e) {
-  const lost = await lostFocus().catch(() => "the page does not answer");
-  if (lost) console.log(`note: another window took the focus (${lost}), so the popover closed`);
   check("the test ran to its end", false, e.stack);
 } finally {
   if (app.exitCode === null) app.kill();

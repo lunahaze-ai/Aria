@@ -3,7 +3,7 @@
 Tray utility that lets one pair of headphones play the sound of two or more computers on the same network.
 
 **Platforms:** Windows 11, Windows 10 and Linux. macOS was dropped on 2026-12-24.
-**Status:** Phase 3 (popover) has begun on Windows 11, by the user's decision. Phase 1's gate is not met (dropouts on Wi-Fi, no full one-hour run), and Phase 0 is still unproven on a real Linux computer and Windows 10. Pairing is not in the popover yet.
+**Status:** Phase 3 (popover) has begun on Windows 11, by the user's decision. Phase 1's gate is not met (dropouts on Wi-Fi, no full one-hour run), and Phase 0 is still unproven on a real Linux computer and Windows 10.
 
 ## Commands
 
@@ -13,7 +13,7 @@ cargo test                                               # includes 8 simulated 
 cargo build --release                                          # standalone target/release/aria-cli.exe
 npm ci --prefix app                                      # once, for the app; needs Node
 cargo build --release -p aria                            # the tray app, target/release/aria.exe
-node tests/window.mjs                                    # clicks through the app, 25 s; quit Aria and keep hands off
+node tests/window.mjs                                    # clicks through the app, about 25 s; quit Aria first
 cargo run --release -p aria-cli -- suite                 # Windows capture tests, about 35 s
 cargo run --release -p aria-cli -- stream-suite          # streaming within one PC, about 65 s
 cargo run --release -p aria-cli -- stream-suite toggle   # only the test that starts and stops listening
@@ -24,6 +24,7 @@ cargo run --release -p aria-cli -- stream-suite mix      # two senders at once, 
 cargo run --release -p aria-cli -- stream-suite share    # sharing all sound, within this PC; keep other apps silent
 cargo run --release -p aria-cli -- stream-suite both     # sharing and listening at once: no echo, 30 s; keep other apps silent
 cargo run --release -p aria-cli -- stream-suite app      # the app's engine without a window, 14 s; keep other apps silent
+cargo run --release -p aria-cli -- stream-suite pair     # two engines pick each other at once, 15 s, silent
 cargo run --release -p aria-cli -- stream-suite idle     # sharing silence: packets and processor load, 25 s
 cargo run --release -p aria-cli -- switch-suite          # switching capture mode by role, about 10 s
 ```
@@ -65,7 +66,7 @@ If it is force-killed midway, check the Windows volume by hand.
 - On Windows, do not add libraries that use `mio` or `tokio` networking: they crash where a VPN has hooked Winsock. See `DECISIONS.md`.
 - Names found on the network are untrusted; only the stored key says who a computer is.
 - Tests that need stored keys use their own `ARIA_PROFILE` and erase it. Never touch the user's own keys.
-- After `aria_net::Error::Interrupted`, pairing must stay off until the user starts it again.
+- One pairing attempt each time the user starts it, incoming or outgoing: everything goes through `pairing::Door`. After `aria_net::Error::Interrupted`, pairing must stay off until the user starts it again. `engine::View` holds the digits, so never log it.
 - Windows capture: ordinary loopback when only sending, exclude mode when also listening. Never play remote sound until `Role::may_play` is true.
 - Audio callbacks must not allocate, lock, log, do I/O or wait. Playback follows this, and debug builds stop on an allocation. The Windows capture thread does not follow it yet.
 - Never report a test as passed unless it was seen to pass. Ask the user to run anything needing a second computer or a human ear.

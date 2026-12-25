@@ -13,9 +13,12 @@
 //!
 //! One guess per time the user starts pairing, that is. An attacker who could start over by
 //! themselves would soon hit equal digits, so once the random numbers are out, any failure is
-//! `Error::Interrupted`, and the caller of `accept` must switch pairing off. `wait` does.
+//! `Error::Interrupted`, and pairing must stay off until the user starts it again. `Door` and
+//! `wait` see to that for calls that come in. Whoever uses `request` must do so for its own.
 
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -49,12 +52,51 @@ fn digits(caller: &[u8; 32], other: &[u8; 32], fingerprint: &[u8; 32]) -> String
     format!("{:06}", u64::from_be_bytes(first) % 1_000_000)
 }
 
+/// Lets a single pairing attempt through each time it is opened, whoever starts it.
+#[derive(Clone, Default)]
+pub struct Door {
+    open: Arc<AtomicBool>,
+    /// What to call this computer.
+    name: Arc<str>,
+}
+
+impl Door {
+    /// Closed at first.
+    pub fn new(name: &str) -> Self {
+        Self {
+            open: Arc::default(),
+            name: name.into(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Only when the user starts pairing, or after an attempt that ended before the random
+    /// numbers were exchanged.
+    pub fn open(&self) {
+        self.open.store(true, SeqCst);
+    }
+
+    pub fn close(&self) {
+        self.open.store(false, SeqCst);
+    }
+
+    /// Whether this attempt may go on. If so, no other one may.
+    pub fn take(&self) -> bool {
+        self.open.swap(false, SeqCst)
+    }
+}
+
 /// Both computers show `digits`; each person says whether they match.
 pub struct Pending {
     connection: Connection,
     digits: String,
     name: String,
     expires: Instant,
+    ours: bool,
+    theirs: bool,
 }
 
 impl Pending {
@@ -67,23 +109,45 @@ impl Pending {
         &self.name
     }
 
-    /// Gives this side's answer and waits for the other's. Returns the key to remember, only if
-    /// both said yes in time.
-    pub fn answer(mut self, matches: bool) -> Result<PublicKey, Error> {
+    /// Gives this side's answer. `outcome` then tells what comes of it.
+    pub fn say(&mut self, matches: bool) -> Result<(), Error> {
         let in_time = Instant::now() < self.expires;
         self.connection
             .send(&Message::Decision(matches && in_time))?;
-        if !matches {
-            return Err(Error::Declined);
+        self.ours = matches && in_time;
+        match (matches, in_time) {
+            (false, _) => Err(Error::Declined),
+            (true, false) => Err(Error::TimedOut),
+            (true, true) => Ok(()),
         }
-        if !in_time {
-            return Err(Error::TimedOut);
+    }
+
+    /// Waits up to `patience`. Returns the key to remember, only once both have said yes in
+    /// time, and an error as soon as the other side says no or leaves.
+    pub fn outcome(&mut self, patience: Duration) -> Result<Option<PublicKey>, Error> {
+        if !(self.ours && self.theirs) {
+            let left = self.expires.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::TimedOut);
+            }
+            match self.connection.receive(patience.min(left)) {
+                Ok(Message::Decision(true)) => self.theirs = true,
+                Ok(Message::Decision(false)) => return Err(Error::Declined),
+                Ok(_) => return Err(Error::BadMessage),
+                Err(Error::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let left = self.expires.saturating_duration_since(Instant::now());
-        match self.connection.receive(left)? {
-            Message::Decision(true) => Ok(*self.connection.peer()),
-            Message::Decision(false) => Err(Error::Declined),
-            _ => Err(Error::BadMessage),
+        Ok((self.ours && self.theirs).then(|| *self.connection.peer()))
+    }
+
+    /// Both of the above: answers, then waits for the other side.
+    pub fn answer(mut self, matches: bool) -> Result<PublicKey, Error> {
+        self.say(matches)?;
+        loop {
+            if let Some(key) = self.outcome(EXPIRY)? {
+                return Ok(key);
+            }
         }
     }
 }
@@ -105,14 +169,32 @@ pub fn request(
         Message::Refused => return Err(Error::NotTrusted),
         _ => return Err(Error::BadMessage),
     };
-    c.send(&Message::Reveal(secret))?;
-    let name = swap_names(&mut c, name)?;
+    // From here on the other side can work out the digits, so it gets no second try.
+    let revealed = c.send(&Message::Reveal(secret));
+    let name = revealed
+        .and_then(|()| swap_names(&mut c, name))
+        .map_err(|_| Error::Interrupted)?;
     Ok(Pending {
         name,
         digits: digits(&secret, &other, &c.fingerprint),
         connection: c,
         expires: Instant::now() + expiry,
+        ours: false,
+        theirs: false,
     })
+}
+
+/// What an attacker would do: ask to pair, perhaps go on until it could know the digits, then
+/// hang up. Returns whether it got that far. Only for tests.
+#[doc(hidden)]
+pub fn peek(stream: TcpStream, identity: &Identity, commit: bool) -> Result<bool, Error> {
+    let mut c = Connection::to_unknown(stream, identity)?;
+    c.send(&Message::Pair)?;
+    if commit {
+        c.send(&Message::Commit([1; 32]))?;
+        return Ok(matches!(c.receive(PATIENCE)?, Message::Nonce(_)));
+    }
+    Ok(false)
 }
 
 fn swap_names(c: &mut Connection, own: &str) -> Result<String, Error> {
@@ -150,6 +232,8 @@ fn finish_pairing(
         name,
         connection: c,
         expires: Instant::now() + expiry,
+        ours: false,
+        theirs: false,
     }))
 }
 
@@ -169,7 +253,7 @@ pub fn wait(
             continue;
         };
         stream.set_nonblocking(false)?;
-        match accept(stream, identity, name, |_| false, Some(EXPIRY)) {
+        match accept(stream, identity, name, |_| false, || Some(EXPIRY)) {
             Ok(Incoming::Pairing(p)) => return Ok(p),
             Err(e @ (Error::Interrupted | Error::NoRandom)) => return Err(e),
             _ => {}
@@ -178,29 +262,34 @@ pub fn wait(
     Err(Error::TimedOut)
 }
 
-/// Answers a call. `pairing` holds the expiry time while the user has pairing switched on.
+/// Answers a call. `pairing` is asked once, for a call that wants to pair and is about to learn
+/// the digits. It returns how long they stay valid, or None if pairing is off.
 pub fn accept(
     stream: TcpStream,
     identity: &Identity,
     name: &str,
     is_paired: impl Fn(&PublicKey) -> bool,
-    pairing: Option<Duration>,
+    pairing: impl FnOnce() -> Option<Duration>,
 ) -> Result<Incoming, Error> {
     let mut c = Connection::from_anyone(stream, identity)?;
-    match (c.receive(PATIENCE)?, pairing) {
-        (Message::Connect, _) if is_paired(c.peer()) => {
+    match c.receive(PATIENCE)? {
+        Message::Connect if is_paired(c.peer()) => {
             c.send(&Message::Welcome)?;
             Ok(Incoming::Connected(c))
         }
-        (Message::Pair, Some(expiry)) => {
+        Message::Pair => {
             let Message::Commit(commit) = c.receive(PATIENCE)? else {
                 return Err(Error::BadMessage);
+            };
+            let Some(expiry) = pairing() else {
+                let _ = c.send(&Message::Refused);
+                return Err(Error::NotTrusted);
             };
             let own: [u8; 32] = random()?;
             // From here on the caller can work out the digits, so it gets no second try.
             finish_pairing(c, name, commit, own, expiry).map_err(|_| Error::Interrupted)
         }
-        (Message::Connect | Message::Pair, _) => {
+        Message::Connect => {
             let _ = c.send(&Message::Refused);
             Err(Error::NotTrusted)
         }
@@ -228,7 +317,7 @@ mod tests {
         let caller = thread::spawn(move || request(a, &Identity::generate().unwrap(), "A", EXPIRY));
         let other = thread::spawn(move || {
             let me = Identity::generate().unwrap();
-            accept(b, &me, "B", |_| false, Some(EXPIRY)).map(|_| ())
+            accept(b, &me, "B", |_| false, || Some(EXPIRY)).map(|_| ())
         });
         let mallory = Identity::generate().unwrap();
         let mut to_caller = Connection::from_anyone(m1, &mallory).unwrap();
@@ -264,6 +353,26 @@ mod tests {
         assert!(matches!(c.receive(PATIENCE), Ok(Message::Nonce(_))));
         drop(c);
         assert!(matches!(waiting.join().unwrap(), Err(Error::Interrupted)));
+    }
+
+    /// The caller must not try again by itself either, once the other side could know the digits.
+    #[test]
+    fn hanging_up_after_the_reveal_interrupts_the_caller() {
+        for reveal in [false, true] {
+            let (a, b) = wire();
+            let mallory = thread::spawn(move || {
+                let mut c = Connection::from_anyone(b, &Identity::generate().unwrap()).unwrap();
+                c.receive(PATIENCE).unwrap(); // Pair
+                c.receive(PATIENCE).unwrap(); // Commit
+                if reveal {
+                    c.send(&Message::Nonce([2; 32])).unwrap();
+                    assert!(matches!(c.receive(PATIENCE), Ok(Message::Reveal(_))));
+                }
+            });
+            let e = request(a, &Identity::generate().unwrap(), "A", EXPIRY).err();
+            assert_eq!(matches!(e, Some(Error::Interrupted)), reveal, "{e:?}");
+            mallory.join().unwrap();
+        }
     }
 
     #[test]
