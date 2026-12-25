@@ -6,10 +6,7 @@ use std::time::{Duration, Instant};
 use aria_engine::engine::{Stage, State, View};
 use tauri::image::Image;
 use tauri::tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    App, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect,
-    include_image,
-};
+use tauri::{App, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Rect};
 
 use crate::{POPOVER, lock};
 
@@ -18,16 +15,30 @@ pub const WIDTH: f64 = 320.0;
 const MARGIN: f64 = 12.0;
 const ID: &str = "aria";
 
-const LIGHT: [Image<'_>; 3] = [
-    include_image!("icons/outline-light.png"),
-    include_image!("icons/filled-light.png"),
-    include_image!("icons/dot-light.png"),
+/// For each size six icons side by side: outline, filled and dot, first for a dark taskbar and
+/// then for a light one. Drawn by `icons/draw.mjs`.
+const ICONS: [(u32, &[u8]); 6] = [
+    (16, include_bytes!("../icons/tray-16.png")),
+    (20, include_bytes!("../icons/tray-20.png")),
+    (24, include_bytes!("../icons/tray-24.png")),
+    (32, include_bytes!("../icons/tray-32.png")),
+    (40, include_bytes!("../icons/tray-40.png")),
+    (48, include_bytes!("../icons/tray-48.png")),
 ];
-const DARK: [Image<'_>; 3] = [
-    include_image!("icons/outline-dark.png"),
-    include_image!("icons/filled-dark.png"),
-    include_image!("icons/dot-dark.png"),
-];
+
+/// The icon in the size that the taskbar shows, so that nothing has to be scaled.
+fn icon(app: &AppHandle, kind: usize, light_taskbar: bool) -> tauri::Result<Image<'static>> {
+    let scale = app.primary_monitor()?.map_or(1.0, |m| m.scale_factor());
+    let wanted = (16.0 * scale).round() as u32;
+    let fits = ICONS.iter().find(|(n, _)| *n >= wanted);
+    let (n, png) = fits.unwrap_or(&ICONS[ICONS.len() - 1]);
+    let all = Image::from_bytes(png)?;
+    let (row, one) = (all.width() as usize * 4, *n as usize * 4);
+    let at = (kind + if light_taskbar { 3 } else { 0 }) * one;
+    let rows = all.rgba().chunks_exact(row);
+    let pixels = rows.flat_map(|r| &r[at..at + one]).copied().collect();
+    Ok(Image::new_owned(pixels, *n, *n))
+}
 
 #[derive(Default)]
 pub struct Popover {
@@ -40,7 +51,7 @@ pub struct Popover {
 
 pub fn create(app: &App) -> tauri::Result<()> {
     TrayIconBuilder::with_id(ID)
-        .icon(LIGHT[0].clone())
+        .icon(icon(app.handle(), 0, taskbar_is_light())?)
         .tooltip("Aria")
         .on_tray_icon_event(|tray, event| {
             let TrayIconEvent::Click {
@@ -77,6 +88,7 @@ pub fn open(app: &AppHandle) {
         fit(app, height);
         let _ = window.show();
         let _ = window.set_focus();
+        app.state::<crate::Aria>().welcome();
     }
 }
 
@@ -153,21 +165,21 @@ pub fn update(app: &AppHandle, view: &View) {
         .collect();
     let mut words = vec!["Aria".to_string()];
     if let Some(who) = view.asking.first() {
-        words.push(format!("{} asks to hear this computer", who.name));
+        words.push(format!("{} wants to listen to this computer", who.name));
     }
     let compare = view.pairing.as_ref();
     let compare = compare.filter(|p| p.stage == Stage::Compare);
     if let Some(other) = compare {
-        words.push(format!("Compare the numbers to connect {}", other.name));
+        words.push(format!("Compare the numbers to add {}", other.name));
     }
     if view.paused {
-        words.push("Paused: headphones disconnected".into());
+        words.push("Headphones disconnected".into());
     }
     if !heard.is_empty() {
-        words.push(format!("Hearing {}", heard.join(", ")));
+        words.push(format!("Listening to {}", heard.join(", ")));
     }
     if let Some(who) = &view.heard_by {
-        words.push(format!("{} is hearing this computer", who.name));
+        words.push(format!("{} is listening to this computer", who.name));
     }
     let needs_user =
         !view.asking.is_empty() || compare.is_some() || view.paused || view.problem.is_some();
@@ -183,8 +195,9 @@ pub fn update(app: &AppHandle, view: &View) {
         return;
     }
     if let Some(tray) = app.tray_by_id(ID) {
-        let icons = if next.1 { &DARK } else { &LIGHT };
-        let _ = tray.set_icon(Some(icons[kind].clone()));
+        if let Ok(icon) = icon(app, kind, next.1) {
+            let _ = tray.set_icon(Some(icon));
+        }
         // Windows shows at most 127 characters.
         let _ = tray.set_tooltip(Some(next.2.chars().take(120).collect::<String>()));
     }

@@ -1,11 +1,16 @@
 [package]
 name = "aria"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Only for tests/update.mjs. Never release it.
+test-updates = ["aria-update/test-source"]
+
 [dependencies]
 aria-engine = { path = "../crates/aria-engine" }
+aria-update = { path = "../crates/aria-update" }
 serde = { version = "1.0", features = ["derive"] }
 tauri = { version = "2.13", features = ["custom-protocol", "image-png", "tray-icon"] }
 tauri-plugin-single-instance = "2.5"

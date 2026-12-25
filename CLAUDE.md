@@ -13,7 +13,10 @@ cargo test                                               # includes 8 simulated 
 cargo build --release                                          # standalone target/release/aria-cli.exe
 npm ci --prefix app                                      # once, for the app; needs Node
 cargo build --release -p aria                            # the tray app, target/release/aria.exe
-node tests/window.mjs                                    # clicks through the app, about 25 s; quit Aria first
+node tests/window.mjs                                    # clicks through the app, about 30 s; your own Aria may keep running
+node tests/update.mjs                                    # updates a copy of the app from a local server, about 40 s; its first lines say what to build
+cargo test -p aria-update -- --ignored                   # reads from the real GitHub
+node app/icons/draw.mjs                                  # redraws all icons from app/icons/mark.svg; needs Edge
 cargo run --release -p aria-cli -- suite                 # Windows capture tests, about 35 s
 cargo run --release -p aria-cli -- stream-suite          # streaming within one PC, about 65 s
 cargo run --release -p aria-cli -- stream-suite toggle   # only the test that starts and stops listening
@@ -55,10 +58,30 @@ All of these play quiet test sounds. Run them one at a time: they share the audi
 `suite` briefly mutes the default output and sets its volume to 0, then restores both.
 If it is force-killed midway, check the Windows volume by hand.
 
+## Releasing
+
+Only when the user asks. The key is made once, by the user, who chooses its password:
+
+```powershell
+cargo run -p aria-update --example release -- key        # secret in ~/.aria/release.key, public in app/update.pub
+```
+
+For each release: raise `version` in `app/Cargo.toml`, build `-p aria`, then sign (asks for the password) and publish both files under the tag `v<version>`:
+
+```powershell
+cargo run -p aria-update --example release -- sign target/release/aria.exe
+gh release create v0.1.0 target/release/aria.exe target/release/aria.exe.minisig
+```
+
+Never release a build with the feature `test-updates`, never read or copy the secret key, and never lose it: installed copies accept no other.
+
 ## Conventions
 
+- Between two computers sound goes one way; the newest listener wins. The popover shows nothing the user can see already, and never moves or asks without need.
+- Updates install only on the user's click. Nothing is installed that the release key has not signed.
+
 - `crates/aria-core` makes no OS calls, so everything in it can be simulated.
-- `crates/aria-engine` holds what the app does, `crates/aria-platform` capture, playback, keys and discovery. `app/` only shows it. All wording is in `app/ui/strings.ts` and `app/src/tray.rs`.
+- `crates/aria-engine` holds what the app does, `crates/aria-platform` capture, playback, keys and discovery, `crates/aria-update` updates. `app/` only shows it. All wording is in `app/ui/strings.ts` and `app/src/tray.rs`.
 - Playback must never move to another output because the old one disappeared. Do not use cpal's default device directly; see `player.rs`.
 - `crates/aria-net` holds the protocol. Do not invent cryptography, and never log keys or pairing digits.
 - There is no unencrypted mode; do not add one. `send` captures only its test-tone child process. Only `share`, `both` and the app's engine may capture everything, and only after a yes on that computer. Tests that capture everything stay on 127.0.0.1.

@@ -754,21 +754,24 @@ fn send_tone(to: std::net::SocketAddr, me: Arc<Identity>) -> Result<(), String> 
     Ok(())
 }
 
-/// The other computer for `tests/window.mjs`, on port 47,801 of this one, with throwaway keys.
+/// The other computer for `tests/window.mjs`, on port 47,805 of this one, with throwaway keys.
+/// The app is on 47,804, so that the user's own copy can keep running.
 /// Lets the app hear a tone, and obeys what is typed until the input ends:
 /// "ask" to hear the app, "door" to be paired with, "call" to pair with the app, "match" or "no"
-/// about the digits, "peek" to hang up once the digits could be known.
+/// about the digits, "undecided" to let the app wait for Allow from now on, "peek" to hang up once the digits could be known.
 pub fn peer() -> Outcome {
     let keys = TestKeys::new()?;
     let app = *keys.0[0].identity()?.public();
     let me = Arc::new(keys.0[1].identity()?);
     let here = std::net::Ipv4Addr::LOCALHOST;
-    let (own, to) = (crate::PORT + 1, (here, crate::PORT).into());
+    let (own, to) = (crate::PORT + 5, (here, crate::PORT + 4).into());
     let door = Door::new(TEST_KEYS[1]);
     let known = move |k: &aria_net::PublicKey| *k == app;
     let mut server = Server::with_door(here.into(), own, me.clone(), known, door.clone())?;
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (ending, asker) = (done.clone(), me.clone());
+    let undecided = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait = undecided.clone();
     let (compare, comparing) = std::sync::mpsc::channel::<Pending>();
     let called = compare.clone();
     thread::spawn(move || {
@@ -781,6 +784,7 @@ pub fn peer() -> Outcome {
             match line.as_str() {
                 "ask" => println!("asked: {:?}", link::ask(to, &asker, |k| *k == app, own)),
                 "door" => door.open(),
+                "undecided" => wait.store(true, std::sync::atomic::Ordering::SeqCst),
                 "call" => match dial().and_then(|s| request(s, &asker, TEST_KEYS[1], EXPIRY)) {
                     Ok(p) => show(p),
                     Err(e) => println!("called: {e:?}"),
@@ -805,6 +809,10 @@ pub fn peer() -> Outcome {
         match server.receive() {
             Heard::Asked { answer, .. } => {
                 println!("the app wants to hear this");
+                if undecided.load(std::sync::atomic::Ordering::SeqCst) {
+                    answer.give(Reply::Waiting);
+                    continue;
+                }
                 answer.give(Reply::Yes);
                 let me = me.clone();
                 thread::spawn(move || println!("tone ended: {:?}", send_tone(to, me)));
@@ -830,11 +838,11 @@ struct Aria {
 }
 
 impl Aria {
-    fn start(who: usize, port: u16, other: u16) -> Result<Self, Box<dyn Error>> {
+    fn start(who: usize, port: u16, other: u16, name: &str) -> Result<Self, Box<dyn Error>> {
         // With a temporary folder of its own, since only one copy may normally run.
         let temp = std::env::temp_dir().join(format!("aria-test-{who}"));
         std::fs::create_dir_all(&temp)?;
-        let place = format!("other=127.0.0.1:{other}");
+        let place = format!("{name}=127.0.0.1:{other}");
         let mut child = win::me(&["run", "127.0.0.1", &port.to_string(), &place])
             .env(PROFILE, TEST_KEYS[who])
             .env("TMP", &temp)
@@ -874,6 +882,60 @@ impl Aria {
     }
 }
 
+/// Between two computers sound goes one way: to the one that was switched on last. Both play at
+/// volume 0, or this computer would hear itself.
+fn one_way(keys: &TestKeys, both: &mut [Aria; 2], ports: [u16; 2]) -> Outcome {
+    let on = || -> Result<Vec<bool>, Box<dyn Error>> {
+        let all = keys.0[..2].iter().map(|s| Ok(s.paired()?[0].on));
+        all.collect()
+    };
+    let settles = |wanted: &dyn Fn(&[bool]) -> bool| -> Result<bool, Box<dyn Error>> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            if wanted(&on()?) {
+                // It must stay that way, too.
+                thread::sleep(Duration::from_secs(2));
+                return Ok(wanted(&on()?));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(false)
+    };
+    // Both switched on, as an earlier version allowed.
+    for i in [0, 1] {
+        both[i].say("quit")?;
+        both[i].until("stopped")?;
+        both[i].child.0.wait()?;
+        let mut p = keys.0[i].paired()?.remove(0);
+        (p.on, p.allowed, p.stopped, p.volume) = (true, true, false, 0);
+        keys.0[i].change(&p)?;
+    }
+    for i in [0, 1] {
+        // Once paired, they know each other by the name of this computer.
+        let name = keys.0[i].paired()?.remove(0).name;
+        both[i] = Aria::start(i, ports[i], ports[1 - i], &name)?;
+        both[i].until("; 1 ")?;
+    }
+    if !settles(&|on| on[0] != on[1])? {
+        for a in both.iter_mut() {
+            println!("  it said: {:#?}", a.lines.try_iter().collect::<Vec<_>>());
+        }
+        return Err(format!("both were on, and it did not settle: {:?}", on()?).into());
+    }
+    println!("  both switched on: only one stays on");
+    for i in [0, 1, 0] {
+        if on()?[i] {
+            continue;
+        }
+        both[i].say("hear 1")?;
+        if !settles(&|on| on[i] && !on[1 - i])? {
+            return Err(format!("switching on {i} did not win: {:?}", on()?).into());
+        }
+        println!("  switching on the other one turns the sound around");
+    }
+    Ok(())
+}
+
 /// Both users pick each other's computer at the same moment, which must still give one pairing.
 /// Nothing is played or shared.
 fn pair_test() -> Outcome {
@@ -884,10 +946,10 @@ fn pair_test() -> Outcome {
             keys.0[i].forget(&p.key)?;
         }
     }
-    let ports = [crate::PORT, crate::PORT + 1];
+    let ports = [crate::PORT + 2, crate::PORT + 3]; // the user's own copy may be running
     let mut both = [
-        Aria::start(0, ports[0], ports[1])?,
-        Aria::start(1, ports[1], ports[0])?,
+        Aria::start(0, ports[0], ports[1], "other")?,
+        Aria::start(1, ports[1], ports[0], "other")?,
     ];
     for round in 1..=5 {
         for a in &mut both {
@@ -921,15 +983,33 @@ fn pair_test() -> Outcome {
         for (i, store) in keys.0[..2].iter().enumerate() {
             let all = store.paired()?;
             let right = all.len() == 1 && all[0].key == *keys.0[1 - i].identity()?.public();
-            if !right || all[0].allowed {
+            if !right || all[0].allowed == all[0].on {
                 return Err(format!("computer {i} remembered the wrong thing").into());
             }
         }
-        // Exactly the one whose call got through hears the other.
+        // Exactly the one whose call got through hears the other, which has allowed that.
         let on = keys.0[..2].iter().map(|s| Ok(s.paired()?[0].on));
         let on = on.collect::<Result<Vec<bool>, Box<dyn Error>>>()?;
         if on[0] == on[1] {
             return Err(format!("switched on: {on:?}").into());
+        }
+        if round == 5 {
+            // Stopping lasts, also when the one that is heard starts again.
+            let heard = on.iter().position(|on| !on).unwrap_or_default();
+            both[heard].say("stop 1")?;
+            both[heard].say("quit")?;
+            both[heard].until("stopped")?;
+            both[heard].child.0.wait()?;
+            let p = keys.0[heard].paired()?.remove(0);
+            if p.allowed || !p.stopped {
+                return Err("the stop was not saved".into());
+            }
+            both[heard] = Aria::start(heard, ports[heard], ports[1 - heard], "other")?;
+            both[1 - heard].until("Refused")?;
+            println!("  stopping still holds after a restart");
+        }
+        if round == 5 {
+            one_way(&keys, &mut both, ports)?;
         }
         for a in &mut both {
             a.say("forget 1")?;
@@ -952,15 +1032,24 @@ fn app_test() -> Outcome {
     let keys = TestKeys::new()?;
     let aria = *keys.0[0].identity()?.public();
     let me = Arc::new(keys.0[1].identity()?);
-    let mut peer = keys.0[0].paired()?.remove(0);
+    // It hears one computer and is heard by another.
+    let mut peer = keys.0[0].paired()?.remove(1);
     peer.on = true;
     keys.0[0].change(&peer)?;
     let here = std::net::Ipv4Addr::LOCALHOST;
-    let (own, app) = (crate::PORT + 1, (here, crate::PORT).into());
+    let (own, app) = (crate::PORT + 7, (here, crate::PORT + 6).into());
     let mut server = Server::open(here.into(), own, me.clone(), move |k| *k == aria)?;
-    let place = format!("{}={here}:{own}", TEST_KEYS[1]);
-    let mut child = win::me(&["run", "127.0.0.1", &crate::PORT.to_string(), &place])
+    let singer = Arc::new(keys.0[2].identity()?);
+    let stage = own + 1;
+    let mut other = Server::open(here.into(), stage, singer.clone(), move |k| *k == aria)?;
+    // The user's own copy may be running.
+    let temp = std::env::temp_dir().join("aria-test-app");
+    std::fs::create_dir_all(&temp)?;
+    let place = format!("{}={here}:{stage}", TEST_KEYS[2]);
+    let mut child = win::me(&["run", "127.0.0.1", &(crate::PORT + 6).to_string(), &place])
         .env(PROFILE, TEST_KEYS[0])
+        .env("TMP", &temp)
+        .env("TEMP", &temp)
         .stdin(std::process::Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or("no input")?;
@@ -985,12 +1074,21 @@ fn app_test() -> Outcome {
             link::ask(app, &asker, |k| *k == aria, own).ok()
         })
     });
-    let mut tone = None;
+    // It wants to hear the singer: call it and send a tone until it has had enough.
+    let tone = thread::spawn(move || {
+        while now() < 10.0 {
+            if let Heard::Asked { answer, .. } = other.receive() {
+                answer.give(Reply::Yes);
+                return Some(send_tone(app, singer).map(|()| now()));
+            }
+        }
+        None
+    });
     let mut noise = None;
     let mut typed = [
         (4.5, "allow 1"),
-        (9.0, "stop"),
-        (12.0, "mute 1"),
+        (9.0, "stop 1"),
+        (12.0, "mute 2"),
         (13.5, "quit"),
     ]
     .into_iter()
@@ -1003,30 +1101,19 @@ fn app_test() -> Outcome {
         if let Some((_, words)) = typed.next_if(|(at, _)| now() >= *at) {
             writeln!(stdin, "{words}")?;
         }
-        match server.receive() {
-            // It wants to hear this computer: call it and send a tone until it has had enough.
-            Heard::Asked { answer, .. } => {
-                answer.give(Reply::Yes);
-                let me = me.clone();
-                tone.get_or_insert_with(|| {
-                    thread::spawn(move || send_tone(app, me).map(|()| now()))
-                });
-            }
-            Heard::Audio { packet, .. } => {
-                first.get_or_insert(now());
-                last = now();
-                heard.resize(packet.position as usize, 0.0);
-                heard.extend(packet.audio.iter().step_by(2).map(|s| *s as f32 / 32768.0));
-            }
-            _ => {}
+        if let Heard::Audio { packet, .. } = server.receive() {
+            first.get_or_insert(now());
+            last = now();
+            heard.resize(packet.position as usize, 0.0);
+            heard.extend(packet.audio.iter().step_by(2).map(|s| *s as f32 / 32768.0));
         }
     }
     let quit = now();
     let ok = child.0.try_wait()?.is_some_and(|s| s.success());
     let load = win::cpu_secs(&child.0)? / quit * 100.0;
     let answers = asking.join().expect("asking panicked");
-    let told = tone.ok_or("it never asked to hear this computer")?;
-    let told = told.join().expect("tone panicked")?;
+    let told = tone.join().expect("tone panicked");
+    let told = told.ok_or("it never asked to hear the other computer")??;
     let played = recorder.join().expect("recorder panicked")?;
     let loud = sounding(&played);
     let (from, to) = *loud.first().ok_or("it played nothing")?;

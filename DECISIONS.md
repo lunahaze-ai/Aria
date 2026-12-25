@@ -234,9 +234,57 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-24: Updates from GitHub releases
+
+**Decision, by the user:** Aria updates itself to the latest release, with clear states and no surprises.
+
+- **What happens by itself:** looking once a day, first 30 s after starting, and downloading while no sound is connected, because a download can make Wi-Fi sound stutter. **What needs a click:** installing. There is no pop-up, notification or tray mark.
+- **What the user sees:** when the new version is ready, one line in the popover with "Update" and "Later". "Later" is remembered for that version. Everything else (checking, percent, cancel, errors) is one line in the "⋯" menu. A failed check never shows outside the menu. After updating, the popover opens with "Updated to ...".
+- **Trust:** a minisign signature by a release key whose public half is built into Aria (`app/update.pub`). The signed comment holds the version and the system, so an old release cannot be passed off as new. HTTPS and GitHub alone are not trusted. The file is checked after downloading and again before installing.
+- **The secret key** is made by whoever publishes, with a password, outside the project. Until `app/update.pub` holds a key, updates are off.
+- **Network:** WinHTTP. It uses Windows' proxy and certificates, and needs neither `tokio` nor `mio` (see "Avoid event-driven socket libraries"), which Tauri's own updater would bring. GitHub sees the computer's address and the name "Aria", nothing else.
+- **Replacing:** the running file is renamed to `aria.old.exe`, the new one takes its name, Aria restarts, and the new one deletes the old. If any step fails, the old one stays. The path stays the same, so a firewall rule for it should still apply.
+- **Limits:** Windows only. If a signed release cannot start, going back is by hand. There is no check for metered connections.
+
+**Evidence:** `tests/update.mjs` takes the real app through every state with a local server: no release, damaged download, cancel, later, blocked install, install and restart. Passed. The unit tests refuse changed files, other keys, raised versions and other systems. Reading from the real GitHub worked with the VPN connected. A real release has not been tried, since there is none.
+
+## 2026-12-24: Sound goes one way, and a calmer popover
+
+**Evidence:** the user's two real computers both said "Connected. X is playing nothing", because each was switched on to hear the other. The user found that "totally confusing". The user then asked for the least attention and no duplication.
+
+- **One way between two computers.** Starting to be heard by a computer switches off hearing it here. The newest choice wins, and a third computer is not affected. The question before Allow says so.
+- **If both are on already**, as an earlier version allowed, both would give way. So for up to 10 s the one with the lower key does not, and exactly one stays on. An older version of Aria does not give way, so both computers need this one.
+- `aria-cli both` still shares and listens at once, and the echo protection stays: with three computers, one can do both.
+- **One row per computer** replaces the two sections below. At rest it is a name and a switch. A line of text appears only when there is something the user cannot see already, a volume only while connected, and a button only when there is something to do.
+- "Details" is gone. Quality and delay are in the menu; a weak connection is mentioned only after 10 s of it.
+- **The menu takes the place of the list**, so no computer is on the screen twice. It holds permission, removing, adding, the version and quitting.
+- **One verb:** computers "listen to" each other. Before it was hear, play and share.
+
+**Evidence, on this PC:** `stream-suite pair` starts two engines with both switched on, and one stays on. Then switching on the other one turns the sound around, both ways. The window test checks that at rest there are only names, and that no computer is listed twice.
+
+## 2026-12-24: Icons
+
+The user's logo, redrawn as a vector (`app/icons/mark.svg`) by tracing the picture. `draw.mjs` draws every size on its own. Below 32 px the folds would blur, so there are two flat pieces with a gap. Tray states differ in brightness and shape, not only in colour: grey for idle, coloured for connected, a dot when the user is needed. This changes "outline and filled" in the brief: an outline of this logo cannot be read at 16 px.
+
+## 2026-12-24: Who hears whom, and connecting in three clicks
+
+*Partly replaced by "Sound goes one way" above.*
+
+**Evidence:** the user's first try on two real computers. The popover said "Not connected, the time ran out" above a computer that was connected and hearing this one. The user could not tell which way the sound went.
+
+- **Two sections.** "Play here" lists the computers this one can play, each with its state in words. "This computer's sound" says who hears it, or that nobody does. The volume shows only once there is something to hear.
+- **A search that finds nobody is not a failure.** It just closes. Only a computer that was picked can "not be added", and that message goes when the popover closes.
+- **Computers that are there already** are listed as "already added". Before, they were left out without a word, so the search looked broken.
+- **Three clicks.** With nobody added yet, opening the popover starts looking. "Listen" picks a computer. The other user then confirms the digits and allows being heard in one question, which says so. This changes "Allow is a separate step" below. Nothing is heard without that yes, and the two-minute and one-attempt limits stay.
+- If both users choose Listen at once, one call wins, and the other user is asked to allow it. The other direction needs its own switch and yes.
+- **One place for permission.** The "⋯" menu had an unlabelled switch for who may hear this computer, beside Remove. The user could not tell what it was for, and it overlapped with Stop. It is gone. "This computer's sound" now lists every computer that hears it, may hear it, was stopped or was told "Not now", each with one button.
+- **"Stop" is remembered** until the user chooses Allow, also after a restart. This changes "until ... restarts Aria" below. The key store keeps it in a free bit of version 2, so a version of Aria from before this reports the list as damaged once a computer has been stopped.
+- After pairing, Aria remembers the address it has just used instead of searching for the computer again.
+- Tests of the window, of pairing and of the engine use ports 47802 to 47807 and settings of their own, so they can run beside the user's own copy.
+
 ## 2026-12-24: Pairing in the app
 
-**How it works:** both users choose "Connect a computer". Each then sees the other in a list, and one of them chooses Connect. Both screens show six digits, and both users confirm. The one who chose Connect then asks to hear the other, where the user still has to choose Allow.
+**How it worked at first** (now shorter, see above): both users choose "Connect a computer". Each then sees the other in a list, and one of them chooses Connect. Both screens show six digits, and both users confirm. The one who chose Connect then asks to hear the other, where the user still has to choose Allow.
 
 **Why both have to start it.** The brief shows the request on the other computer without anyone starting it there. But an app that always answers would let someone in the middle try again and again until the digits happen to match. So a computer can be paired only for two minutes after its user asks for it, and only one attempt per press gets as far as the digits (`Door`). That holds for calls going out as well as coming in. If an attempt breaks off after the digits could be known, pairing stays off until the user presses again.
 

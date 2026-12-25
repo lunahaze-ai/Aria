@@ -16,6 +16,8 @@ interface Computer {
   quality: number;
   allowed: boolean;
   stopped: boolean;
+  /** It was told no, and still asks. */
+  wants: boolean;
 }
 
 interface Who {
@@ -27,7 +29,9 @@ interface Pairing {
   stage: Stage;
   name: string;
   digits: string | null;
+  asked: boolean;
   found: string[];
+  known: string[];
 }
 
 interface View {
@@ -38,6 +42,18 @@ interface View {
   asking: Who[];
   pairing: Pairing | null;
   problem: string | null;
+  update: Update;
+}
+
+type UpdateStage = keyof typeof text.update;
+
+interface Update {
+  stage: UpdateStage | "off";
+  version: string;
+  next: string;
+  percent: number;
+  later: boolean;
+  updated: boolean;
 }
 
 interface Tauri {
@@ -48,10 +64,11 @@ interface Tauri {
 const { core, event } = (window as unknown as { __TAURI__: Tauri }).__TAURI__;
 const act = (action: string, id = "", value = 0) => void core.invoke("act", { action, id, value });
 
+const update = (action: string) => void core.invoke("update", { action });
+
 const byId = (id: string) => document.getElementById(id)!;
 const popover = byId("popover");
 const output = byId("output");
-const details = byId("details");
 const more = byId("more");
 const menu = byId("menu");
 
@@ -115,6 +132,36 @@ function keep<T>(
   for (const element of old.values()) element.remove();
 }
 
+/** What there is to say about a computer: usually nothing. */
+interface Note {
+  words: string;
+  button?: { label: string; name: string; action: string };
+}
+
+/** Since when each connection has been poor. A short dip is not worth moving the page for. */
+const poorSince = new Map<string, number>();
+function isWeak({ id, quality }: Computer): boolean {
+  if (quality > 0) poorSince.delete(id);
+  else if (!poorSince.has(id)) poorSince.set(id, Date.now());
+  return Date.now() - (poorSince.get(id) ?? Infinity) > 10_000;
+}
+
+function notesOf(c: Computer, view: View): Note[] {
+  const weak = c.state === "playing" && isWeak(c);
+  const words = weak ? text.weak : text.state[c.state](c.name);
+  const notes: Note[] = words ? [{ words }] : [];
+  if (view.heardBy?.id === c.id) {
+    const stop = { label: text.stop, name: text.stopOne(c.name), action: "stop" };
+    notes.push({ words: text.listening, button: stop });
+  } else if (c.wants) {
+    const allow = { label: text.allow, name: text.allowOne(c.name), action: "allow" };
+    notes.push({ words: text.wants, button: allow });
+  }
+  return notes;
+}
+
+const isConnected = (c: Computer) => c.state === "playing" || c.state === "silent";
+
 function computerRow(c: Computer): HTMLElement {
   const row = make("div", "computer");
   const slider = make("input", "volume");
@@ -128,8 +175,10 @@ function computerRow(c: Computer): HTMLElement {
   };
   slider.addEventListener("input", moved("volume"));
   slider.addEventListener("change", moved("saveVolume"));
-  const hear = toggle(text.hear(c.name), (on) => act("hear", c.id, Number(on)));
-  row.append(make("span", "name", c.name), hear, make("p", "state"), slider, make("p", "measures"));
+  const note = make("div", "note");
+  note.setAttribute("aria-live", "polite");
+  const listen = toggle(text.listenTo(c.name), (on) => act("hear", c.id, Number(on)));
+  row.append(make("span", "name", c.name), listen, note, slider);
   return row;
 }
 
@@ -138,100 +187,163 @@ function fill(slider: HTMLInputElement) {
   slider.setAttribute("aria-valuetext", text.percent(slider.valueAsNumber));
 }
 
-function updateComputer(row: HTMLElement, c: Computer) {
-  const [, hear, state, slider, measures] = row.children as unknown as [
-    HTMLElement,
-    HTMLElement,
-    HTMLElement,
-    HTMLInputElement,
-    HTMLElement,
-  ];
-  hear.setAttribute("aria-checked", String(c.on));
-  say(state, text.state[c.state](c.name));
-  state.hidden = !state.textContent;
-  slider.hidden = !c.on;
+function updateComputer(row: HTMLElement, c: Computer, view: View) {
+  const listen = row.querySelector<HTMLElement>(".switch")!;
+  const slider = row.querySelector<HTMLInputElement>(".volume")!;
+  const note = row.querySelector(".note")!;
+  listen.setAttribute("aria-checked", String(c.on));
+  // Only when there is something to turn up or down.
+  slider.hidden = !(isConnected(c) || c.state === "reconnecting");
   if (!slider.matches(":active")) {
     slider.value = String(c.volume);
     fill(slider);
   }
-  const connected = c.state === "playing" || c.state === "silent";
-  measures.hidden = !detailed || !connected;
-  if (!measures.hidden) {
-    const [delay, buffer] = [Math.round(c.delayMs), Math.round(c.bufferMs)];
-    say(measures, text.measures(delay, text.quality[c.quality]!, buffer));
+  const hadFocus = note.contains(document.activeElement);
+  keep(
+    note,
+    notesOf(c, view),
+    (n) => `${n.words} ${n.button?.action}`,
+    ({ words, button: b }) => {
+      if (!b) return make("p", "", words);
+      return line(words, b.label, () => act(b.action, c.id), b.name);
+    },
+  );
+  if (hadFocus && !note.contains(document.activeElement)) {
+    (note.querySelector("button") ?? listen).focus();
   }
 }
 
-function askCard(who: Who): HTMLElement {
-  const card = make("div", "card");
-  const title = make("h2", "", text.askTitle(who.name));
-  const buttons = make("div", "buttons");
-  buttons.append(
-    button(text.allow, "accent", () => act("allow", who.id, 1)),
-    button(text.notNow, "", () => act("notNow", who.id)),
-  );
-  card.append(title, make("p", "", text.askBody), buttons);
-  return card;
+function card(title: string, body: string, ...rest: HTMLElement[]): HTMLElement {
+  const element = make("div", "card");
+  element.append(make("h2", "", title), ...(body ? [make("p", "", body)] : []), ...rest);
+  return element;
 }
 
+function buttons(...all: HTMLElement[]): HTMLElement {
+  const element = make("div", "buttons");
+  element.append(...all);
+  return element;
+}
+
+function askCard(who: Who, listening: boolean): HTMLElement {
+  const body = listening ? `${text.askBody} ${text.askSwap(who.name)}` : text.askBody;
+  const allow = button(text.allow, "accent", () => act("allow", who.id));
+  const notNow = button(text.notNow, "", () => act("notNow", who.id));
+  return card(text.askTitle(who.name), body, buttons(allow, notNow));
+}
+
+const hasEnded = (stage: Stage) =>
+  stage === "declined" || stage === "expired" || stage === "interrupted";
+
 /** A new card for each stage; only the list of computers changes within one. */
-function pairCard({ stage, name, digits }: Pairing): HTMLElement {
-  const card = make("div", "card pairing");
-  const [title, body] = text.pairing[stage](name);
-  card.append(make("h2", "", title));
+function pairCard({ stage, name, digits, asked }: Pairing): HTMLElement {
+  const comparing = stage === "compare";
+  const allowing = comparing && asked;
+  const [title, body] = allowing ? text.asked(name) : text.pairing[stage](name);
+  const middle: HTMLElement[] = [];
   if (digits) {
     const number = make("p", "digits", `${digits.slice(0, 3)} ${digits.slice(3)}`);
     number.setAttribute("role", "img"); // so that it is read digit by digit
     number.setAttribute("aria-label", [...digits].join(" "));
-    card.append(number);
+    middle.push(number);
   }
-  card.append(make("p", "", body));
-  if (stage === "looking") card.append(make("div", "found"));
-  const buttons = make("div", "buttons");
-  const ended = stage === "declined" || stage === "expired" || stage === "interrupted";
-  if (stage === "compare") buttons.append(button(text.match, "accent", () => act("digitsMatch")));
-  if (ended) buttons.append(button(text.tryAgain, "accent", () => act("pair")));
-  buttons.append(button(ended ? text.close : text.cancel, "", () => act("stopPairing")));
-  card.append(buttons);
-  return card;
+  if (stage === "looking") middle.push(make("div", "found"));
+  const choices: HTMLElement[] = [];
+  if (comparing) {
+    choices.push(button(allowing ? text.allow : text.yes, "accent", () => act("digitsMatch")));
+  }
+  if (hasEnded(stage)) choices.push(button(text.tryAgain, "", () => act("pair")));
+  const close = hasEnded(stage) ? text.close : comparing && !allowing ? text.no : text.cancel;
+  choices.push(button(close, "", () => act("stopPairing")));
+  const element = card(title, body, ...middle, buttons(...choices));
+  element.classList.add("pairing");
+  return element;
 }
 
-function updatePairCard(card: HTMLElement, { found }: Pairing) {
-  const list = card.querySelector(".found");
+function updatePairCard(element: HTMLElement, { found, known }: Pairing) {
+  const list = element.querySelector(".found");
   if (!list) return;
+  const items = [
+    ...found.map((name) => ({ name, isNew: true })),
+    ...known.map((name) => ({ name, isNew: false })),
+    ...(found.length ? [] : [{ name: "", isNew: true }]),
+  ];
   keep(
     list,
-    found.length ? found : [""],
-    (name) => name,
-    (name) => {
+    items,
+    (item) => `${item.isNew} ${item.name}`,
+    ({ name, isNew }) => {
       if (!name) return make("p", "", text.looking);
-      const row = line(name, text.connect, () => act("pairWith", name));
-      row.querySelector("button")!.setAttribute("aria-label", text.connectOne(name));
+      if (isNew) return line(name, text.listen, () => act("pairWith", name), text.listenTo(name));
+      const row = make("div", "line");
+      row.append(make("span", "", name), make("span", "aside", text.added));
       return row;
     },
   );
 }
 
-/** One sentence and one button. */
-function line(words: string, label: string, onClick: () => void): HTMLElement {
+/** One sentence and one button. `name` is the button's full name for Narrator. */
+function line(words: string, label: string, onClick: () => void, name = label): HTMLElement {
   const element = make("div", "line");
-  element.append(make("span", "", words), button(label, "", onClick));
+  const action = button(label, "", onClick);
+  action.setAttribute("aria-label", name);
+  element.append(make("span", "", words), action);
   return element;
 }
 
+/** The only place where an update asks for attention: once it is ready, or the user started it. */
+function updateNews(view: View): { key: string; create: () => HTMLElement } | null {
+  const { stage, version, next, later, updated } = view.update;
+  if (stage === "ready" && !later) {
+    const connected = view.heardBy || view.computers.some(isConnected);
+    const small = connected ? text.updateStops : text.updateRestarts;
+    const create = () => {
+      const row = line(text.updateReady(next), text.update.ready(next)[1]!, () => update("install"));
+      row.querySelector("span")!.append(make("small", "", small));
+      row.append(button(text.later, "", () => update("later")));
+      return row;
+    };
+    return { key: `update ready ${next} ${small}`, create };
+  }
+  if (stage === "installing") {
+    return { key: "update installing", create: () => make("p", "", text.update.installing(next)[0]) };
+  }
+  if (stage === "notInstalled" && !later) {
+    const create = () => {
+      const row = line(text.updateFailed, text.tryAgain, () => update("install"));
+      row.append(button(text.later, "", () => update("later")));
+      return row;
+    };
+    return { key: "update failed", create };
+  }
+  if (updated) return { key: "updated", create: () => make("p", "", text.updated(version)) };
+  return null;
+}
+
+const updateActions: Partial<Record<UpdateStage | "off", string>> = {
+  unknown: "check",
+  latest: "check",
+  available: "download",
+  downloading: "cancel",
+  ready: "install",
+  unreachable: "download",
+  damaged: "download",
+  notInstalled: "install",
+};
+
 let latest: View | null = null;
-let detailed = localStorage.getItem("details") === "true";
 let removing = "";
 
 function show(view: View) {
   latest = view;
-  say(output, view.output ? text.playingIn(view.output) : PRODUCT);
+  const { pairing } = view;
+  say(output, view.output && view.computers.some(isConnected) ? text.playingIn(view.output) : PRODUCT);
 
   type Alert = { key: string; create: () => HTMLElement; update?: (e: HTMLElement) => void };
-  const alerts: Alert[] = view.asking.map((who) => ({
-    key: `ask ${who.id}`,
-    create: () => askCard(who),
-  }));
+  const alerts: Alert[] = view.asking.map((who) => {
+    const listening = view.computers.some((c) => c.id === who.id && c.on);
+    return { key: `ask ${who.id} ${listening}`, create: () => askCard(who, listening) };
+  });
   if (view.paused) {
     const create = () => line(text.pausedOutput, text.playHere, () => act("playHere"));
     alerts.push({ key: "paused", create });
@@ -240,112 +352,120 @@ function show(view: View) {
     const words = view.problem;
     alerts.push({ key: `problem ${words}`, create: () => make("p", "problem", words) });
   }
-  const { pairing } = view;
   if (pairing) {
     alerts.push({
       key: `pair ${pairing.stage} ${pairing.name}`,
       create: () => pairCard(pairing),
-      update: (card) => updatePairCard(card, pairing),
+      update: (element) => updatePairCard(element, pairing),
     });
   } else if (!view.computers.length && !view.problem) {
-    const create = () => line(text.none, text.pair, () => act("pair"));
-    alerts.push({ key: "none", create });
+    alerts.push({ key: "none", create: () => button(text.add, "wide", add) });
   }
+  const news = updateNews(view);
+  keep(byId("news"), news ? [news] : [], (n) => n.key, (n) => n.create());
   const pairingHadFocus = document.activeElement?.closest(".pairing");
   keep(byId("alerts"), alerts, (a) => a.key, (a) => a.create(), (e, a) => a.update?.(e));
   // The next card takes over the focus, on the button that does no harm.
   if (pairingHadFocus && !pairingHadFocus.isConnected) {
     document.querySelector<HTMLElement>(".pairing .buttons button:last-child")?.focus();
   }
-  keep(byId("computers"), view.computers, (c) => c.id, computerRow, updateComputer);
-
-  const stopped = view.computers.filter((c) => c.stopped);
-  const lines = [
-    ...(view.heardBy ? [{ who: view.heardBy, heard: true }] : []),
-    ...stopped.map((who) => ({ who, heard: false })),
-  ];
-  keep(
-    byId("sharing"),
-    lines,
-    (l) => `${l.heard} ${l.who.id}`,
-    (l) =>
-      l.heard
-        ? line(text.heardBy(l.who.name), text.stop, () => act("stop"))
-        : line(text.stopped(l.who.name), text.allow, () => act("allow", l.who.id, 1)),
+  keep(byId("computers"), view.computers, (c) => c.id, computerRow, (row, c) =>
+    updateComputer(row, c, view),
   );
-
-  details.setAttribute("aria-expanded", String(detailed));
   showMenu(view);
 }
 
+const add = () => {
+  act("pair");
+  openMenu(false);
+};
+
+const permission = (c: Computer) => (c.allowed ? "allowed" : c.stopped ? "blocked" : "asks");
+
+/** What is rarely needed: who may listen, how good the connection is, and removing. */
 function showMenu(view: View) {
-  const entries = [
-    ...(view.computers.length ? ["title"] : []),
-    ...view.computers.map((c) => c.id),
-    ...(view.computers.length && !view.pairing ? ["pair"] : []),
-    "quit",
-  ];
-  const find = (id: string) => view.computers.find((c) => c.id === id);
-  // A row asking "are you sure?" is a different one, so it has a different key.
+  const canAdd = view.computers.length > 0 && !view.pairing;
+  type Entry = Computer | "add" | "update" | "quit";
+  const entries: Entry[] = [...view.computers, ...(canAdd ? (["add"] as const) : []), "update", "quit"];
+  const hadFocus = document.activeElement?.closest<HTMLElement>("#menu > *")?.dataset.key;
+  const id = (key: string) => key.split(" ")[0]!;
   keep(
     menu,
     entries,
-    (id) => (id === removing ? `sure ${id}` : id),
-    (id) => {
-      const c = find(id);
-      if (id === "title") return make("h2", "", text.mayHear);
-      if (id === "pair") {
-        return button(text.pair, "plain", () => {
-          act("pair");
-          openMenu(false);
-        });
+    // A row that looks different is a different one, so it has a different key.
+    (e) => (e === "update" ? `update ${view.update.stage}` : typeof e === "string" ? e : `${e.id} ${e.id === removing ? "sure" : permission(e)}`),
+    (e) => {
+      if (e === "quit") return button(text.quit, "plain", () => void core.invoke("quit"));
+      if (e === "add") {
+        return button(text.add, "plain", add);
       }
-      if (!c) return button(text.quit, "plain", () => void core.invoke("quit"));
-      const row = make("div", "line");
-      if (id === removing) {
-        const done = (sure: boolean) => () => {
-          removing = "";
-          if (sure) act("forget", id);
-          if (latest) show(latest);
-        };
-        row.append(
-          make("span", "", text.removeSure(c.name)),
-          button(text.remove, "", done(true)),
-          button(text.cancel, "", done(false)),
-        );
+      if (e === "update") {
+        const { stage, version, next, percent } = view.update;
+        const row = make("div", "line");
+        const words = make("span", "", text.version(version));
+        row.append(words);
+        if (stage === "off") return row;
+        const [, label] = text.update[stage](next, percent);
+        words.append(make("small"));
+        const action = updateActions[stage];
+        if (label && action) row.append(button(label, "", () => update(action)));
         return row;
       }
-      const remove = button(text.remove, "", () => {
-        removing = id;
+      const ask = (which: string) => () => {
+        removing = which;
         if (latest) show(latest);
-        menu.querySelector<HTMLElement>(`[data-key="sure ${id}"] button:last-child`)?.focus();
-      });
-      remove.setAttribute("aria-label", text.removeOne(c.name));
-      const may = toggle(text.mayHearOne(c.name), (on) => act("allow", id, Number(on)));
-      row.append(make("span", "", c.name), remove, may);
+      };
+      const row = make("div", "line");
+      if (e.id === removing) {
+        const sure = button(text.remove, "", () => {
+          act("forget", e.id);
+          ask("")();
+        });
+        row.append(make("span", "", text.removeSure(e.name)), sure, button(text.cancel, "", ask("")));
+        return row;
+      }
+      const words = make("span", "", e.name);
+      words.append(make("small"));
+      const change = e.allowed
+        ? button(text.block, "", () => act("stop", e.id))
+        : button(text.allow, "", () => act("allow", e.id));
+      change.setAttribute("aria-label", (e.allowed ? text.blockOne : text.allowOne)(e.name));
+      const remove = button(text.remove, "", ask(e.id));
+      remove.setAttribute("aria-label", text.removeOne(e.name));
+      row.append(words, change, remove);
       return row;
     },
-    (row, id) => {
-      const c = find(id);
-      if (c) row.querySelector(".switch")?.setAttribute("aria-checked", String(c.allowed));
+    (row, e) => {
+      const small = row.querySelector("small");
+      const { stage, next, percent } = view.update;
+      if (e === "update" && small && stage !== "off") say(small, text.update[stage](next, percent)[0]!);
+      if (typeof e === "string" || !small) return;
+      const parts = [text[permission(e)]];
+      if (isConnected(e)) {
+        parts.push(text.measures(text.quality[e.quality]!, Math.round(e.delayMs)));
+      }
+      say(small, parts.join(" · "));
     },
   );
+  // A row that takes the place of the one just used gets its focus, on the harmless button.
+  if (hadFocus && !menu.contains(document.activeElement)) {
+    const next = [...menu.children].find((c) => id((c as HTMLElement).dataset.key!) === id(hadFocus));
+    const choices = next?.querySelectorAll<HTMLElement>("button");
+    choices?.[removing ? choices.length - 1 : 0]?.focus();
+  }
 }
 
-say(details, text.details);
-say(more, "⋯");
-more.setAttribute("aria-label", text.more);
-details.addEventListener("click", () => {
-  detailed = !detailed;
-  localStorage.setItem("details", String(detailed));
-  if (latest) show(latest);
-});
+/** The menu takes the place of the computers, so that nothing is on the screen twice. */
 const openMenu = (open: boolean) => {
   menu.hidden = !open;
+  byId("computers").hidden = byId("news").hidden = open;
   removing = "";
+  say(more, open ? text.done : "⋯");
+  more.setAttribute("aria-label", open ? text.done : text.more);
   more.setAttribute("aria-expanded", String(open));
   if (latest) show(latest);
 };
+openMenu(false);
 more.addEventListener("click", () => openMenu(menu.hidden === true));
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") void core.invoke("hide");
@@ -358,5 +478,11 @@ new ResizeObserver(() => {
 }).observe(popover);
 
 void event.listen<View>("view", (e) => show(e.payload));
-void event.listen("closed", () => openMenu(false));
+void event.listen("closed", () => {
+  poorSince.clear();
+  openMenu(false);
+  // Old news the next time.
+  if (latest?.update.updated) update("seen");
+  if (latest?.pairing && hasEnded(latest.pairing.stage)) act("stopPairing");
+});
 void core.invoke<View>("view").then(show);

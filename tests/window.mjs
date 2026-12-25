@@ -3,66 +3,19 @@
 //   cargo build --release && cargo build --release -p aria
 //   node tests/window.mjs [folder for pictures]
 //
-// Quit Aria first. The popover stays open during the test, also when another window is used. It uses throwaway keys, stays on 127.0.0.1 and plays a quiet tone.
+// Your own Aria may keep running. The popover stays open during the test, also when another window is used. It uses throwaway keys, stays on 127.0.0.1 and plays a quiet tone.
 import { spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { attach, check, sleep, until, verdict } from "./page.mjs";
 
 const DEBUG = 9333;
 const pictures = process.argv[2];
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-let failed = 0;
-function check(what, ok, seen = "") {
-  if (!ok) failed++;
-  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok ? "" : `: ${seen}`}`);
-}
-async function until(what, test, patience = 8000) {
-  const start = Date.now();
-  let seen;
-  while (Date.now() - start < patience) {
-    seen = await test().catch((e) => ({ error: e.message }));
-    if (seen === true) return check(what, true);
-    await sleep(100);
-  }
-  check(what, false, JSON.stringify(seen));
-}
+const built = process.env.ARIA_BUILT ?? "target/release";
+const temp = mkdtempSync(join(tmpdir(), "aria-window-"));
 
-/** The page, through WebView2's debugging port, which only this test switches on. */
-async function attach() {
-  for (let i = 0; i < 60; i++, await sleep(250)) {
-    const pages = await fetch(`http://127.0.0.1:${DEBUG}/json`).then((r) => r.json()).catch(() => []);
-    const page = pages.find((p) => p.type === "page");
-    if (!page) continue;
-    const socket = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((done, fail) => ((socket.onopen = done), (socket.onerror = fail)));
-    const waiting = new Map();
-    const errors = [];
-    let last = 0;
-    socket.onmessage = ({ data }) => {
-      const message = JSON.parse(data);
-      if (message.id) waiting.get(message.id)(message.result ?? message);
-      else if (message.method === "Runtime.exceptionThrown") errors.push(data);
-      else if (message.params?.entry?.level === "error") errors.push(data);
-    };
-    const send = (method, params = {}) =>
-      new Promise((done) => {
-        waiting.set(++last, done);
-        socket.send(JSON.stringify({ id: last, method, params }));
-      });
-    await send("Runtime.enable");
-    await send("Log.enable");
-    const run = async (expression) => {
-      const options = { expression, awaitPromise: true, returnByValue: true, userGesture: true };
-      const r = await send("Runtime.evaluate", options);
-      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description);
-      return r.result.value;
-    };
-    return { send, run, errors };
-  }
-  throw new Error("the window never opened its debugging port");
-}
-
-const cli = spawn("target/release/aria-cli.exe", ["peer"]);
+const cli = spawn(join(built, "aria-cli.exe"), ["peer"]);
 const said = [];
 cli.stdout.on("data", (d) => said.push(...String(d).split(/\r?\n/).filter(Boolean)));
 cli.stderr.on("data", (d) => console.log("peer:", String(d).trim()));
@@ -73,15 +26,18 @@ const env = {
   ARIA_PROFILE: "test listener",
   ARIA_IP: "127.0.0.1",
   ARIA_STAY_OPEN: "1",
-  ARIA_PLACE: "test sender 1=127.0.0.1:47801",
+  ARIA_PLACE: "test sender 1=127.0.0.1:47805",
+  ARIA_PORT: "47804",
+  TMP: temp,
+  TEMP: temp,
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG}`,
 };
-const app = spawn("target/release/aria.exe", [], { env });
+const app = spawn(join(built, "aria.exe"), [], { env });
 app.stderr.on("data", (d) => console.log("app:", String(d).trim()));
 const exited = new Promise((done) => app.on("exit", (code) => done(code)));
 
 try {
-  const page = await attach();
+  const page = await attach(DEBUG);
   const text = () => page.run("document.body.innerText");
   const shows = (words, yes = true) => async () => {
     const all = await text();
@@ -98,7 +54,7 @@ try {
   };
 
   await sleep(500);
-  const second = spawn("target/release/aria.exe", [], { env });
+  const second = spawn(join(built, "aria.exe"), [], { env });
   const code = await new Promise((done) => second.on("exit", done));
   check("starting it again only opens the popover of the first", code === 0, code);
   await until("which then has the focus", async () => (await page.run("document.hasFocus()")) || "no focus");
@@ -107,50 +63,78 @@ try {
     const all = await text();
     return (all.includes("test sender 1") && all.includes("test sender 2")) || all;
   });
+  const rest = (await text()).split(/\n+/).filter(Boolean).join("|");
+  check("at rest there are only names", rest === "Aria|⋯|test sender 1|test sender 2", rest);
   await picture("1-off");
   const height = await page.run("innerHeight - document.querySelector('main').offsetHeight");
   check("the window is as high as its content", Math.abs(height) <= 1, height);
 
-  await click("Hear test sender 1");
-  await until("switching it on plays it", shows("Playing in"));
+  await click("Listen to test sender 1");
+  await until("switching it on plays it", shows("Playing in "));
   const slider = label("test sender 1 volume");
   await page.run(`{ const s = ${slider}; s.focus(); s.value = 60;
     s.dispatchEvent(new Event("input")); s.dispatchEvent(new Event("change")); }`);
-  // It remembers whether it was open, also from an earlier run.
-  if (!(await page.run(`${label("Details")}.ariaExpanded === "true"`))) await click("Details");
-  await until("details show the delay", async () => /\d+ ms delay/.test(await text()) || text());
   await sleep(700);
   const kept = `document.activeElement === ${slider} && ${slider}.value + " " + ${slider}.getAttribute("aria-valuetext")`;
   check("focus and volume survive updates", (await page.run(kept)) === "60 60 percent", await page.run(kept));
   await picture("2-hearing");
+  await click("More options");
+  await until("the menu shows the delay", async () => /(Good|Fair|Poor), \d+ ms/.test(await text()) || text());
+  await picture("2-menu");
+  await click("Done");
 
-  await click("Hear test sender 2");
+  await click("Listen to test sender 2");
   await until("one that is off says so", shows("Asleep or on another network"), 15000);
-  await click("Hear test sender 2");
+  await click("Listen to test sender 2");
   await until("and is quiet again when switched off", shows("Asleep", false));
 
   cli.stdin.write("ask\n");
-  await until("a request appears", shows("Let test sender 1 hear this computer?"));
+  await until("a request appears", shows("Let test sender 1 listen to this computer?"));
+  await until("and says that the sound changes direction", shows("You stop listening to test sender 1."));
   check("nothing is shared before Allow", !said.includes("hearing the app"), said);
   await picture("3-asked");
   await click("Not now");
   await until("not now removes it", shows("Let test sender 1", false));
   cli.stdin.write("ask\n");
   await until("and answers no", async () => said.at(-1) === "asked: Ok(No)" || said);
-
-  await click("More options");
-  await picture("4-more");
-  await click("test sender 1 may hear this computer");
+  await until("which can still be changed", shows("Wants to listen to this computer"));
+  await click("Allow test sender 1");
   cli.stdin.write("ask\n");
-  await until("once allowed, it hears this computer", shows("test sender 1 is hearing this computer"));
+  await until("once allowed, it hears this computer", shows("Listening to this computer"));
   await until("and the stand-in agrees", async () => said.includes("hearing the app") || said);
+  await until("so this one stops hearing it", async () =>
+    (await page.run(`${label("Listen to test sender 1")}.ariaChecked`)) === "false" || text());
+  await until("and tells it so", async () => said.includes("tone ended: Ok(())") || said);
+  await until("nor says that anything plays here", shows("Playing in", false));
   await picture("5-heard");
-  await click("Stop");
+  await page.run(`${label("Stop test sender 1")}.focus()`);
+  await click("Stop test sender 1");
   await until("Stop stops it", async () => said.includes("the app stopped") || said);
-  await until("and says so", shows("can't hear this computer for now"));
+  await until("and the row is quiet again", shows("Listening to this computer", false));
+  const next = await page.run("document.activeElement.ariaLabel");
+  check("the focus stays in the row", next === "Listen to test sender 1", next);
+  cli.stdin.write("ask\n");
+  await until("it is refused from then on", async () => said.at(-1) === "asked: Ok(No)" || said);
+  await sleep(500);
+  check("without asking the user again", !(await text()).includes("Let test sender 1"), await text());
+  await until("only a quiet line in its row", shows("Wants to listen to this computer"));
+  await click("More options");
+  await until("the menu says so too", shows("Blocked"));
+  await picture("4-more");
+  const switches = await page.run("document.querySelectorAll('#menu [role=switch]').length");
+  check("the menu has no switches", switches === 0, switches);
+  const twice = await page.run(`[...document.querySelectorAll("#popover *")]
+    .filter((e) => e.offsetParent && e.firstChild?.nodeValue === "test sender 1").length`);
+  check("each computer is on the screen once", twice === 1, twice);
 
-  await click("Hear test sender 1");
-  await until("switching off tells the other side", async () => said.includes("tone ended: Ok(())") || said);
+  let ends = said.filter((l) => l.startsWith("tone ended")).length;
+  await click("Done");
+  await click("Listen to test sender 1");
+  await until("it can be heard again", shows("Playing in "));
+  await click("Listen to test sender 1");
+  await until("switching off tells the other side", async () =>
+    said.filter((l) => l === "tone ended: Ok(())").length > ends || said);
+  await click("More options");
   await click("Remove test sender 2");
   await until("removing asks first", shows("Remove test sender 2?"));
   await click("Remove");
@@ -170,7 +154,9 @@ try {
     await until("removing it", async () => (await page.run(`!!${label("Remove test sender 1")}`)) || "no button");
     await click("Remove test sender 1");
     await click("Remove");
-    await until("leaves nobody", shows("No paired computers yet"));
+    // The menu hides the list, so ask the page itself.
+    await until("leaves nobody", async () =>
+      (await page.run("!document.querySelector('.computer') && !document.querySelector('#menu small')?.closest('.line').innerText.includes('test sender')")) || text());
   };
   let mark = said.length;
   const since = () => (mark = said.length);
@@ -178,12 +164,12 @@ try {
   await removeIt();
   say("call");
   await until("nobody can pair before the user wants to", heard("called: NotTrusted", mark));
-  await click("Connect a computer");
-  await until("the other computer is listed", async () => (await page.run(`!!${label("Connect test sender 1")}`)) || text());
+  await click("Add a computer");
+  await until("the other computer is listed", async () => (await page.run(`!!${label("Listen to test sender 1")}`)) || text());
   await picture("6-found");
-  await page.run(`${label("Connect test sender 1")}.focus()`);
-  await click("Connect test sender 1");
-  await until("it waits until pairing is started there", shows("Connecting to test sender 1"));
+  await page.run(`${label("Listen to test sender 1")}.focus()`);
+  await click("Listen to test sender 1");
+  await until("it waits until pairing is started there", shows("Waiting for test sender 1"));
   check("and shows no number yet", (await shown()) === "", await shown());
   const focused = await page.run("document.activeElement.textContent");
   check("Cancel now has the focus", focused === "Cancel", focused);
@@ -195,60 +181,93 @@ try {
   say("match");
   await sleep(500);
   check("one yes is not enough", (await shown()) !== "" && !said.slice(mark).some((l) => l.startsWith("paired")), said);
-  await click("They match");
+  await click("Yes");
   await until("both say yes: paired", heard("paired: Ok(true)", mark));
-  await until("and whoever chose Connect asks to hear the other", heard("the app wants to hear this", mark));
-  await until("and plays it", async () => /\d+ ms delay/.test(await text()) || text());
+  await until("and whoever chose Listen asks to hear the other", heard("the app wants to hear this", mark));
+  await until("and plays it", shows("Playing in "));
   await until("which is switched on", async () =>
-    (await page.run(`${label("Hear test sender 1")}.ariaChecked`)) === "true" || text());
+    (await page.run(`${label("Listen to test sender 1")}.ariaChecked`)) === "true" || text());
 
   await removeIt();
   await until("removing it ends its sound", async () => said.slice(mark).includes("tone ended: Ok(())") || said);
-  await click("Connect a computer");
+  await click("Add a computer");
   since();
   say("call");
   await until("called by the other: the same number", sameDigits(mark));
   await click("Cancel");
   say("match");
   await until("Cancel is a no", async () => said.slice(mark).some((l) => l.startsWith("paired: Err")) || said);
-  await until("and nobody is paired", shows("No paired computers yet"));
+  await until("and nobody is paired", async () =>
+    (await page.run(`!!${label("Add a computer")} && !${label("Listen to test sender 1")}`)) || text());
 
-  await click("Connect a computer");
+  await click("Add a computer");
   since();
   say("call");
   await until("again a number", sameDigits(mark));
   say("no");
-  await until("a no there is shown here at once", shows("It was cancelled on test sender 1."));
+  await until("a no there is shown here at once", shows("Cancelled on test sender 1"));
   await picture("8-declined");
   await click("Try again");
-  await until("trying again", shows("On the other computer"));
+  await until("trying again", shows("Open Aria on the computer you want to listen to."));
   since();
   say("peek");
   await until("hanging up to see other digits", heard("peeked: true", mark));
-  await until("ends pairing", shows("The connection broke off."));
+  await until("ends pairing", shows("The connection was lost"));
   say("call");
   await until("and gets no second go", heard("called: NotTrusted", mark));
 
   await click("Try again");
-  await until("trying again", shows("On the other computer"));
+  await until("trying again", shows("Open Aria on the computer you want to listen to."));
   since();
   say("call");
   await until("a new number", sameDigits(mark));
-  await click("They match");
-  await until("waits for the other side", shows("Waiting for test sender 1"));
+  await until("which asks for everything in one go", shows("Let test sender 1 listen to this computer?"));
+  await picture("9-allow");
+  await click("Allow");
+  await until("waits for the other side", shows("Confirm on test sender 1"));
+  check("still with the number", (await shown()).length === 6, await shown());
   say("match");
   await until("paired again", heard("paired: Ok(true)", mark));
-  await until("and listed", async () => (await page.run(`!!${label("Hear test sender 1")}`)) || text());
-  const on = await page.run(`${label("Hear test sender 1")}.ariaChecked`);
+  await until("and listed", async () => (await page.run(`!!${label("Listen to test sender 1")}`)) || text());
+  const on = await page.run(`${label("Listen to test sender 1")}.ariaChecked`);
   check("but switched off, as the other one asked", on === "false", on);
   say("ask");
-  await until("being paired does not allow hearing", shows("Let test sender 1 hear this computer?"));
-  check("so nothing is shared", !said.slice(mark).includes("hearing the app"), said);
+  await until("Allow counted for hearing too", heard("asked: Ok(Yes)", mark));
+  await until("and it says who hears what", shows("Listening to this computer"));
+  // Heard there, but not allowed to hear it back yet.
+  say("undecided");
+  await click("Listen to test sender 1");
+  await until("waiting for Allow says so", shows("Choose Allow on test sender 1"));
+  const sliders = await page.run("[...document.querySelectorAll('.volume')].filter((s) => s.offsetParent).length");
+  check("without a volume for sound that is not there", sliders === 0, sliders);
+  await click("More options");
+  await picture("9-waiting");
+  await click("Done");
+  await click("Stop test sender 1");
+  await until("until stopped", heard("the app stopped", mark));
+  await click("More options");
+  await until("and blocked", shows("Blocked"));
+  await click("Allow test sender 1");
+  await until("allowed again, it may listen", shows("May listen"));
+  await click("Block test sender 1");
+  await until("and can be blocked before it listens", shows("Blocked"));
+
+  // Looking for more computers shows the ones that are there already.
+  await click("Add a computer");
+  await until("a computer that is there already is not missing without a word", shows("Added"));
+  await click("Cancel");
+  await click("Listen to test sender 1");
+
+  // Opening Aria with nobody added yet goes straight to looking.
+  await removeIt();
+  await new Promise((done) => spawn(join(built, "aria.exe"), [], { env }).on("exit", done));
+  await until("opening it with nobody added starts looking", shows("Open Aria on the computer you want to listen to."));
+  await until("and finds the other", async () => (await page.run(`!!${label("Listen to test sender 1")}`)) || text());
 
   for (const scheme of ["light", "dark"]) {
     const features = [{ name: "prefers-color-scheme", value: scheme }];
     await page.send("Emulation.setEmulatedMedia", { features });
-    await picture(`9-${scheme}`);
+    await picture(`10-${scheme}`);
   }
   const small = await page.run(`[...document.querySelectorAll("button, input")]
     .filter((b) => b.offsetParent && b.offsetHeight < 28).map((b) => b.outerHTML)`);
@@ -269,7 +288,7 @@ try {
   cli.stdin.end(); // the stand-in then erases the throwaway keys
   await Promise.race([new Promise((done) => cli.on("exit", done)), sleep(3000)]);
 }
+rmSync(temp, { recursive: true, force: true });
 const keys = spawnSync("cmdkey", ["/list"], { encoding: "utf8" }).stdout;
 check("no test keys are left", !/test (listener|sender)/.test(keys));
-console.log(failed ? `=> FAIL (${failed})` : "=> PASS");
-process.exit(failed ? 1 : 0);
+verdict();

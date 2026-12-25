@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="125 164 296 210">
+  <defs>
+    <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="300" y1="170" x2="170" y2="370">
+      <stop offset="0" stop-color="#4ff5ec"/><stop offset=".45" stop-color="#22d6dc"/><stop offset="1" stop-color="#00d6e2"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="205" y1="250" x2="268" y2="284">
+      <stop offset=".3" stop-color="#0a8fa3" stop-opacity="0"/><stop offset="1" stop-color="#0a8fa3" stop-opacity=".55"/>
+    </linearGradient>
+    <linearGradient id="top" gradientUnits="userSpaceOnUse" x1="0" y1="186" x2="0" y2="232">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="below"><rect x="125" y="164" width="296" height="210" fill="url(#top)"/></mask>
+    <linearGradient id="leg" gradientUnits="userSpaceOnUse" x1="285" y1="215" x2="400" y2="335">
+      <stop offset="0" stop-color="#021d42"/><stop offset=".45" stop-color="#063768"/><stop offset="1" stop-color="#1273a5"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="318" y1="266" x2="300" y2="312">
+      <stop offset="0" stop-color="#07406d"/><stop offset=".45" stop-color="#0e6f90"/><stop offset="1" stop-color="#1fc0cb"/>
+    </linearGradient>
+    <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="236" y1="312" x2="312" y2="290">
+      <stop offset="0" stop-color="#03264c"/><stop offset="1" stop-color="#03264c" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="fold" gradientUnits="userSpaceOnUse" x1="290" y1="306" x2="405" y2="376">
+      <stop offset="0" stop-color="#02183a"/><stop offset=".5" stop-color="#073562"/><stop offset="1" stop-color="#1f6ca2"/>
+    </linearGradient>
+  </defs>
+  <!-- From back to front. Each runs a little under the next, so that no gaps shine through. -->
+  <path fill="url(#leg)" d="M284 209L288 196C296 186 318 184 331 203L421 374C400 340 350 285 285 274L270 246Z"/>
+  <path fill="url(#fold)" d="M270 304C300 306 311 325 325 344C340 364 360 374 388 374L421 374C396 330 350 297 294 298Z"/>
+  <path id="barshape" fill="url(#bar)" d="M255 268.500C330 259 393 306 421 374C392 330 345 303 295 303.500C268 304 245 313 228 327L222 330Z"/>
+  <path fill="url(#shade)" d="M255 268.500C330 259 393 306 421 374C392 330 345 303 295 303.500C268 304 245 313 228 327L222 330Z"/>
+  <path id="ribbon" fill="url(#front)" d="M125 374L236 186C245 171 261 164 278 164C302 164 320 177 331 203C326 195 320 191 312 191C303 191 296 194 290 205L228 327C207 359 184 374 152 374Z"/>
+  <path fill="url(#edge)" mask="url(#below)" d="M125 374L236 186C245 171 261 164 278 164C302 164 320 177 331 203C326 195 320 191 312 191C303 191 296 194 290 205L228 327C207 359 184 374 152 374Z"/>
+</svg>

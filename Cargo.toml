@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/aria-core", "crates/aria-net", "crates/aria-platform", "crates/aria-engine", "crates/aria-cli", "app"]
+members = ["crates/aria-core", "crates/aria-net", "crates/aria-platform", "crates/aria-engine", "crates/aria-update", "crates/aria-cli", "app"]
 # The app needs Node to build, and takes longer: `cargo build --release -p aria`.
-default-members = ["crates/aria-core", "crates/aria-net", "crates/aria-platform", "crates/aria-engine", "crates/aria-cli"]
+default-members = ["crates/aria-core", "crates/aria-net", "crates/aria-platform", "crates/aria-engine", "crates/aria-update", "crates/aria-cli"]
 
 [profile.dev]
 opt-level = 1

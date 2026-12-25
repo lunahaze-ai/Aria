@@ -58,6 +58,8 @@ pub struct Paired {
     pub name: String,
     /// It may hear this computer. Being paired alone does not allow that.
     pub allowed: bool,
+    /// The user has stopped it from hearing this computer, so it is not to ask again.
+    pub stopped: bool,
     /// Hear it here, whenever it can be reached,
     pub on: bool,
     /// this loud, in percent.
@@ -70,6 +72,7 @@ impl Paired {
             key,
             name: name.into(),
             allowed: false,
+            stopped: false,
             on: false,
             volume: 100,
         }
@@ -184,7 +187,7 @@ fn encode(all: &[Paired]) -> Vec<u8> {
         out.extend(p.key);
         out.push(p.name.len() as u8);
         out.extend(p.name.as_bytes());
-        out.push(p.allowed as u8 | (p.on as u8) << 1);
+        out.push(p.allowed as u8 | (p.on as u8) << 1 | (p.stopped as u8) << 2);
         out.push(p.volume);
     }
     out
@@ -201,10 +204,11 @@ fn decode(bytes: &[u8]) -> Option<Vec<Paired>> {
         match version {
             1 => {} // before computers could be heard without a command
             2 => {
-                let ([flags @ 0..4, volume @ 0..=100], after) = more.split_first_chunk()? else {
+                let ([flags @ 0..8, volume @ 0..=100], after) = more.split_first_chunk()? else {
                     return None;
                 };
                 (p.allowed, p.on, p.volume) = (flags & 1 != 0, flags & 2 != 0, *volume);
+                p.stopped = flags & 4 != 0;
                 more = after;
             }
             _ => return None,
@@ -225,6 +229,7 @@ mod tests {
             .map(|i| Paired {
                 allowed: i % 2 == 0,
                 on: i % 3 == 0,
+                stopped: i % 5 == 0,
                 volume: i,
                 ..Paired::new([i; 32], "é".repeat(32))
             })

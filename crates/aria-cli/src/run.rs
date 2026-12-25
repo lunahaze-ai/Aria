@@ -9,7 +9,7 @@ use aria_engine::engine::{Engine, Options, Stage, View};
 
 use crate::keys::PROFILE;
 
-const HELP: &str = "commands: hear N, mute N, volume N percent, allow N, deny N, notnow N, stop, play, forget N, pair, connect NAME, match, cancel, quit";
+const HELP: &str = "commands: hear N, mute N, volume N percent, allow N, notnow N, stop N, play, forget N, pair, connect NAME, match, cancel, quit";
 
 pub fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let places = args.iter().skip(2).map(|a| {
@@ -62,10 +62,9 @@ fn obey(engine: &Engine, view: &View, line: &str) -> Option<()> {
         "hear" => engine.hear(id()?, true),
         "mute" => engine.hear(id()?, false),
         "volume" => engine.set_volume(id()?, words.get(2)?.parse().ok()?, true),
-        "allow" => engine.allow(id()?, true),
-        "deny" => engine.allow(id()?, false),
+        "allow" => engine.allow(id()?),
         "notnow" => engine.not_now(id()?),
-        "stop" => engine.stop_sharing(),
+        "stop" => engine.stop(id()?),
         "play" => engine.play_here(),
         "forget" => engine.forget(id()?),
         "pair" => engine.pair(),

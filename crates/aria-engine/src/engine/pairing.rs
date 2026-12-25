@@ -1,5 +1,6 @@
 //! Pairing from the window: both users choose to pair, one of them picks the other computer, and
-//! both compare six digits.
+//! both compare six digits. The one who picked wants to listen, so the other one's yes to the digits
+//! also allows being heard, and the window says so.
 //!
 //! Each time the user starts it, one attempt gets as far as the digits, whether it came in or
 //! went out. `Door` sees to that. Everything here ends when the user cancels.
@@ -50,7 +51,11 @@ pub struct Pairing {
     /// The other computer, by the name it claims.
     pub name: String,
     pub digits: Option<String>,
+    /// With the digits: the other computer asks to hear this one.
+    pub asked: bool,
     pub found: Vec<String>,
+    /// Found too, but already paired.
+    pub known: Vec<String>,
 }
 
 /// From the user starting to pair until it has worked or is closed.
@@ -60,6 +65,8 @@ pub(super) struct Session {
     until: Instant,
     /// By name, with when each was last found.
     found: BTreeMap<String, (Vec<SocketAddr>, Instant)>,
+    known: Vec<String>,
+    asked: bool,
     stage: Stage,
     name: String,
     digits: Option<String>,
@@ -73,7 +80,9 @@ impl Session {
             stage: self.stage,
             name: self.name.clone(),
             digits: self.digits.clone(),
+            asked: self.asked,
             found: self.found.keys().cloned().collect(),
+            known: self.known.clone(),
         }
     }
 
@@ -109,6 +118,8 @@ impl Engine {
             number,
             until: Instant::now() + OPEN,
             found: BTreeMap::new(),
+            known: Vec::new(),
+            asked: false,
             stage: Stage::Looking,
             name: String::new(),
             digits: None,
@@ -179,14 +190,21 @@ fn look(shared: &Shared, number: u64) {
         };
         if shared.quitting() || Instant::now() > s.until {
             shared.door.close();
-            s.fail(Stage::Expired);
+            match s.stage {
+                // Nobody was picked, so nothing has failed.
+                Stage::Looking => inside.pairing = None,
+                _ => s.fail(Stage::Expired),
+            }
             return;
         }
         for (name, addresses) in found {
-            s.found.insert(name, (addresses, Instant::now()));
+            if !known.contains(&name.to_lowercase()) {
+                s.found.insert(name, (addresses, Instant::now()));
+            } else if !s.known.contains(&name) {
+                s.known.push(name);
+            }
         }
-        s.found
-            .retain(|name, (_, at)| at.elapsed() < LISTED && !known.contains(&name.to_lowercase()));
+        s.found.retain(|_, (_, at)| at.elapsed() < LISTED);
     }
 }
 
@@ -216,8 +234,9 @@ fn call(shared: &Shared, number: u64, addresses: &[SocketAddr]) {
         if let Some(stream) = stream
             && shared.door.take()
         {
+            let address = stream.peer_addr().ok();
             match request(stream, &shared.identity, &own_name(), EXPIRY) {
-                Ok(pending) => return compare(shared, number, pending, true),
+                Ok(pending) => return compare(shared, number, pending, true, address),
                 Err(Error::Interrupted) => return interrupted(shared, number),
                 Err(_) => {
                     // It ended before the digits could be known, so trying again is harmless.
@@ -246,7 +265,7 @@ pub(super) fn called(shared: &Arc<Shared>, pending: Pending) {
     let number = shared.lock().pairing.as_ref().map(|s| s.number);
     if let Some(number) = number {
         let shared = shared.clone();
-        thread::spawn(move || compare(&shared, number, pending, false));
+        thread::spawn(move || compare(&shared, number, pending, false, None));
     }
 }
 
@@ -259,7 +278,13 @@ pub(super) fn call_interrupted(shared: &Shared) {
 }
 
 /// Shows the digits and waits for both users.
-fn compare(shared: &Shared, number: u64, mut pending: Pending, called: bool) {
+fn compare(
+    shared: &Shared,
+    number: u64,
+    mut pending: Pending,
+    called: bool,
+    address: Option<SocketAddr>,
+) {
     let name = match pending.name() {
         "" => "Unnamed computer".to_string(),
         name => name.to_string(),
@@ -274,6 +299,7 @@ fn compare(shared: &Shared, number: u64, mut pending: Pending, called: bool) {
         shared.door.close();
         (s.stage, s.name) = (Stage::Compare, name.clone());
         s.digits = Some(pending.digits().to_string());
+        s.asked = !called;
     }
     let mut said = false;
     let result = loop {
@@ -296,7 +322,12 @@ fn compare(shared: &Shared, number: u64, mut pending: Pending, called: bool) {
     };
     let mut inside = shared.lock();
     match result {
-        Ok(key) => remember(shared, &mut inside, number, key, name, called),
+        Ok(key) => {
+            remember(shared, &mut inside, number, key, name, called);
+            if let Some(c) = inside.computer(&key) {
+                c.address = address.or(c.address);
+            }
+        }
         Err(e) => {
             if let Some(s) = inside.session(number) {
                 s.fail(match e {
@@ -309,7 +340,8 @@ fn compare(shared: &Shared, number: u64, mut pending: Pending, called: bool) {
     }
 }
 
-/// Whoever picked the other computer wants to hear it. Being heard still needs a yes there.
+/// Whoever picked the other computer hears it. The user there has just been asked to allow that,
+/// together with the digits.
 fn remember(
     shared: &Shared,
     inside: &mut Inside,
@@ -324,6 +356,10 @@ fn remember(
         ..old.unwrap_or_else(|| Paired::new(key, name))
     };
     paired.on |= called;
+    if !called {
+        (paired.allowed, paired.stopped) = (true, false);
+        inside.refused.remove(&key);
+    }
     if inside.session(number).is_some() {
         inside.pairing = None;
     }

@@ -6,6 +6,7 @@
 static GUARD: aria_engine::Guard = aria_engine::Guard;
 
 mod tray;
+mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
@@ -13,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aria_engine::engine::{Engine, Options, View};
+use aria_update::{Update, Updater};
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
 const POPOVER: &str = "popover";
@@ -41,6 +44,16 @@ impl Aria {
         *engine = result.ok();
     }
 
+    /// The user has opened the popover. With nobody paired yet, there is only one thing to do.
+    fn welcome(&self) {
+        if let Some(engine) = lock(&self.engine).as_ref() {
+            let view = engine.view();
+            if view.computers.is_empty() && view.pairing.is_none() {
+                engine.pair();
+            }
+        }
+    }
+
     fn view(&self) -> View {
         let running = lock(&self.engine).as_ref().map(Engine::view);
         running.unwrap_or_else(|| View {
@@ -60,7 +73,7 @@ fn options() -> Result<Options, Box<dyn std::error::Error>> {
     Ok(Options {
         profile: test("ARIA_PROFILE").unwrap_or_default(),
         ip: test("ARIA_IP").map_or(Ok([0, 0, 0, 0].into()), |ip| ip.parse())?,
-        port: PORT,
+        port: test("ARIA_PORT").map_or(Ok(PORT), |p| p.parse())?,
         places: test("ARIA_PLACE")
             .map(place)
             .transpose()?
@@ -69,9 +82,24 @@ fn options() -> Result<Options, Box<dyn std::error::Error>> {
     })
 }
 
+/// Everything the popover shows.
+#[derive(Clone, PartialEq, Serialize)]
+struct Shown {
+    #[serde(flatten)]
+    view: View,
+    update: Update,
+}
+
+fn shown(app: &AppHandle) -> Shown {
+    Shown {
+        view: app.state::<Aria>().view(),
+        update: app.state::<Updater>().update(),
+    }
+}
+
 #[tauri::command]
-fn view(aria: State<Aria>) -> View {
-    aria.view()
+fn view(app: AppHandle) -> Shown {
+    shown(&app)
 }
 
 /// What the user chose in the popover. `id` is a computer; the engine ignores unknown ones.
@@ -85,9 +113,9 @@ fn act(aria: State<Aria>, action: &str, id: &str, value: u8) {
         "hear" => engine.hear(id, value != 0),
         "volume" => engine.set_volume(id, value, false),
         "saveVolume" => engine.set_volume(id, value, true),
-        "allow" => engine.allow(id, value != 0),
+        "allow" => engine.allow(id),
         "notNow" => engine.not_now(id),
-        "stop" => engine.stop_sharing(),
+        "stop" => engine.stop(id),
         "playHere" => engine.play_here(),
         "forget" => engine.forget(id),
         "pair" => engine.pair(),
@@ -128,26 +156,31 @@ fn stop(app: &AppHandle) {
 /// Keeps the icon, and the popover while it is open, up to date.
 fn watch(app: &AppHandle) {
     let aria = app.state::<Aria>();
-    let (mut shown, mut tried) = (None, Instant::now());
+    let (mut last, mut tried) = (None, Instant::now());
     while !aria.quitting.load(SeqCst) {
         if tried.elapsed() > Duration::from_secs(3) {
             tried = Instant::now();
             aria.start(); // once another copy of Aria has made room
         }
-        let view = aria.view();
-        tray::update(app, &view);
+        let now = shown(app);
+        tray::update(app, &now.view);
         let open = tray::is_open(app);
         if !open {
-            shown = None;
-        } else if shown.as_ref() != Some(&view) {
-            let _ = app.emit_to(POPOVER, "view", &view);
-            shown = Some(view);
+            last = None;
+        } else if last.as_ref() != Some(&now) {
+            let _ = app.emit_to(POPOVER, "view", &now);
+            last = Some(now);
         }
         thread::sleep(Duration::from_millis(if open { 200 } else { 500 }));
     }
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    if std::env::var_os("ARIA_PROFILE").is_some() {
+        // A test runs beside the user's own copy, with settings of its own.
+        context.config_mut().identifier += ".test";
+    }
     let app = tauri::Builder::default()
         // Must come first. Starting Aria again opens the popover of the copy that runs.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -155,8 +188,16 @@ fn main() {
         }))
         .manage(Aria::default())
         .manage(tray::Popover::default())
-        .invoke_handler(tauri::generate_handler![view, act, fit, hide, quit])
+        .invoke_handler(tauri::generate_handler![
+            view,
+            act,
+            fit,
+            hide,
+            quit,
+            update::update
+        ])
         .setup(|app| {
+            app.manage(update::start(app.handle())?);
             tray::create(app)?;
             WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::App("index.html".into()))
                 .title("Aria")
@@ -187,7 +228,7 @@ fn main() {
             }
             _ => {}
         })
-        .build(tauri::generate_context!());
+        .build(context);
     match app {
         Ok(app) => app.run(|app, event| {
             if let RunEvent::Exit = event {

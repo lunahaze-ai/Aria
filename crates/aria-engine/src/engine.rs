@@ -43,6 +43,8 @@ const BRIEF: Duration = Duration::from_secs(5);
 const AWAY: Duration = Duration::from_secs(30);
 /// An approved call that has not come after this long is probably blocked.
 const BLOCKED: Duration = Duration::from_secs(10);
+/// How long one side insists if both were switched on to hear each other, see `insists`.
+const INSIST: Duration = Duration::from_secs(10);
 /// Sound fades out for 80 ms before a computer is told to stop.
 const FADE: Duration = Duration::from_millis(150);
 
@@ -91,8 +93,10 @@ pub struct Row {
     pub quality: u8,
     /// It may hear this computer.
     pub allowed: bool,
-    /// It may, but was stopped for now.
+    /// The user has stopped it, until they allow it again.
     pub stopped: bool,
+    /// It was told no, and still asks.
+    pub wants: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -159,6 +163,17 @@ impl Computer {
         }
     }
 
+    /// Starts afresh, but keeps the connection until it has faded out.
+    fn switch(&mut self, on: bool) {
+        let mut paired = self.paired.clone();
+        paired.on = on;
+        *self = Self {
+            channel: self.channel,
+            address: self.address,
+            ..Self::new(paired)
+        };
+    }
+
     fn state(&self) -> State {
         if !self.paired.on {
             return State::Off;
@@ -214,8 +229,10 @@ struct Inside {
     sharing: Option<PublicKey>,
     /// Who asks to hear this computer, from where, and when it last did.
     asking: Vec<(PublicKey, SocketAddr, Instant)>,
-    /// Who must not hear it for now, and until when; None is until the user says otherwise.
-    refused: HashMap<PublicKey, Option<Instant>>,
+    /// Who was told "not now", and until when.
+    refused: HashMap<PublicKey, Instant>,
+    /// When someone who was told no last asked again.
+    knocked: HashMap<PublicKey, Instant>,
     pairing: Option<pairing::Session>,
     /// How often pairing was started.
     sessions: u64,
@@ -233,8 +250,14 @@ impl Inside {
     }
 
     fn is_refused(&self, key: &PublicKey) -> bool {
-        let until = self.refused.get(key);
-        until.is_some_and(|t| t.is_none_or(|t| Instant::now() < t))
+        let stopped = |c: &Computer| c.paired.key == *key && c.paired.stopped;
+        self.refused.get(key).is_some_and(|t| Instant::now() < *t)
+            || self.computers.iter().any(stopped)
+    }
+
+    fn wants(&self, key: &PublicKey) -> bool {
+        let last = self.knocked.get(key);
+        self.is_refused(key) && last.is_some_and(|t| t.elapsed() < ASKING)
     }
 
     fn may_hear(&self, key: &PublicKey) -> bool {
@@ -242,14 +265,31 @@ impl Inside {
         known.is_some_and(|c| c.paired.allowed) && !self.is_refused(key)
     }
 
-    /// The newest listener wins.
+    /// The newest listener wins. Between two computers sound goes one way only, so this one
+    /// stops hearing that one. Save it afterwards.
     fn share_with(&mut self, peer: PublicKey, address: SocketAddr) {
+        if let Some(c) = self.computer(&peer).filter(|c| c.paired.on) {
+            c.switch(false);
+        }
         self.calls += 1;
         self.target = Some(Target {
             peer,
             address,
             call: self.calls,
         });
+    }
+
+    /// If both have been switched on to hear each other, each would give way to the other. So for
+    /// a moment the one with the lower key does not, unless it has to wait for a yes anyway.
+    fn insists(&self, peer: &PublicKey, own: &PublicKey) -> bool {
+        let c = self.computers.iter().find(|c| c.paired.key == *peer);
+        c.is_some_and(|c| {
+            c.paired.on
+                && c.channel.is_none()
+                && c.switched.elapsed() < INSIST
+                && matches!(c.reply, None | Some(Reply::Yes))
+                && own < peer
+        })
     }
 
     fn stop_sharing_with(&mut self, peer: &PublicKey) {
@@ -366,7 +406,8 @@ impl Engine {
             buffer_ms: c.health.target_ms,
             quality: c.quality(),
             allowed: c.paired.allowed,
-            stopped: c.paired.allowed && inside.is_refused(&c.paired.key),
+            stopped: c.paired.stopped,
+            wants: inside.wants(&c.paired.key),
         };
         View {
             output: inside.output.clone(),
@@ -395,13 +436,7 @@ impl Engine {
                 return;
             };
             if c.paired.on != on {
-                let paired = Paired {
-                    on,
-                    ..c.paired.clone()
-                };
-                let (channel, address) = (c.channel, c.address);
-                *c = Computer::new(paired);
-                (c.channel, c.address) = (channel, address);
+                c.switch(on);
                 self.shared.save(inside, &key);
             }
         });
@@ -419,20 +454,30 @@ impl Engine {
         });
     }
 
-    /// Lets a computer hear this one from now on, or no longer.
-    pub fn allow(&self, id: &str, yes: bool) {
+    /// Lets a computer hear this one from now on.
+    pub fn allow(&self, id: &str) {
         self.with(id, |inside, key| {
             if let Some(c) = inside.computer(&key) {
-                c.paired.allowed = yes;
+                (c.paired.allowed, c.paired.stopped) = (true, false);
             }
             inside.refused.remove(&key);
-            let waiting = inside.asking.iter().position(|(k, ..)| *k == key);
-            let waiting = waiting.map(|i| inside.asking.remove(i));
-            match waiting {
-                Some((_, address, _)) if yes => inside.share_with(key, address),
-                _ if !yes => inside.stop_sharing_with(&key),
-                _ => {}
+            inside.knocked.remove(&key);
+            if let Some(i) = inside.asking.iter().position(|(k, ..)| *k == key) {
+                let (_, address, _) = inside.asking.remove(i);
+                inside.share_with(key, address);
             }
+            self.shared.save(inside, &key);
+        });
+    }
+
+    /// Ends hearing this one at once, and until `allow`, also after a restart.
+    pub fn stop(&self, id: &str) {
+        self.with(id, |inside, key| {
+            if let Some(c) = inside.computer(&key) {
+                (c.paired.allowed, c.paired.stopped) = (false, true);
+            }
+            inside.asking.retain(|(k, ..)| *k != key);
+            inside.stop_sharing_with(&key);
             self.shared.save(inside, &key);
         });
     }
@@ -441,17 +486,8 @@ impl Engine {
         self.with(id, |inside, key| {
             inside.asking.retain(|(k, ..)| *k != key);
             let until = Instant::now() + NOT_NOW;
-            inside.refused.insert(key, Some(until));
+            inside.refused.insert(key, until);
         });
-    }
-
-    /// Stops whoever hears this computer, until `allow` is called for it or Aria restarts.
-    pub fn stop_sharing(&self) {
-        let mut inside = self.shared.lock();
-        let who = inside.target.take().map(|t| t.peer).or(inside.sharing);
-        if let Some(key) = who {
-            inside.refused.insert(key, None);
-        }
     }
 
     /// Plays on whatever output there is now, after the previous one has gone.
@@ -470,6 +506,7 @@ impl Engine {
             inside.computers.retain(|c| c.paired.key != key);
             // Paired again, it starts afresh, and not allowed to hear anything.
             inside.refused.remove(&key);
+            inside.knocked.remove(&key);
         });
     }
 }
@@ -565,10 +602,19 @@ fn hear(shared: &Arc<Shared>, mut server: Server) {
             } => {
                 let mut inside = shared.lock();
                 let reply = if inside.may_hear(&peer) {
+                    if inside.insists(&peer, shared.identity.public()) {
+                        answer.give(Reply::Yes); // but its own request is about to end this one
+                        continue;
+                    }
+                    let was_on = inside.computer(&peer).is_some_and(|c| c.paired.on);
                     inside.share_with(peer, address);
+                    if was_on {
+                        shared.save(&mut inside, &peer);
+                    }
                     shared.call.notify_all();
                     Reply::Yes
                 } else if inside.is_refused(&peer) {
+                    inside.knocked.insert(peer, Instant::now());
                     Reply::No
                 } else {
                     inside.asking.retain(|(k, ..)| *k != peer);
@@ -661,7 +707,7 @@ fn ask(shared: &Shared, paired: &Paired, known: Option<SocketAddr>) {
             Err(aria_net::Error::Io(_) | aria_net::Error::TimedOut)
         )
     };
-    if !place.is_some_and(&mut try_at) && !options.places.contains_key(&paired.name) {
+    if !place.is_some_and(&mut try_at) && options.ip.is_unspecified() {
         let is_it = |f: &discover::Found| same_name(&f.name, &paired.name);
         let found = discover::find(Duration::from_secs(3), is_it).unwrap_or_default();
         let mut places = found.into_iter().filter(is_it).flat_map(|f| f.addresses);
