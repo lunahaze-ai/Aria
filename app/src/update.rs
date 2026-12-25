@@ -8,20 +8,21 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::{Aria, stop};
 
-const RELEASES: &str = "https://github.com/lunahaze-ai/Aria/releases";
+const LATEST: &str = "https://api.github.com/repos/lunahaze-ai/Aria/releases/latest";
+const FILES: &str = "https://github.com/lunahaze-ai/Aria/releases/download";
 
 pub fn start(app: &AppHandle) -> Result<Updater, Box<dyn std::error::Error>> {
-    let (mut key, mut source) = (include_str!("../update.pub").to_string(), RELEASES.into());
-    let test = |name: &str| std::env::var(name).unwrap_or_default();
+    let (mut latest, mut files) = (LATEST.to_string(), FILES.to_string());
     if cfg!(feature = "test-updates") {
-        (key, source) = (test("ARIA_UPDATE_KEY"), test("ARIA_UPDATE_SOURCE"));
+        let server = std::env::var("ARIA_UPDATE_SOURCE").unwrap_or_default();
+        (latest, files) = (format!("{server}/latest"), format!("{server}/download"));
     } else if std::env::var_os("ARIA_PROFILE").is_some() {
-        key.clear(); // tests stay on this computer
+        latest.clear(); // tests stay on this computer
     }
     let options = Options {
         version: env!("CARGO_PKG_VERSION"),
-        key,
-        source,
+        latest,
+        files,
         folder: app.path().app_local_data_dir()?.join("update"),
         exe: tauri::process::current_binary(&app.env())?,
     };

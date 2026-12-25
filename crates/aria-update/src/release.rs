@@ -1,16 +1,20 @@
-//! What makes a file an update: a minisign signature by Aria's release key. The signature also
-//! covers the version and the kind of computer, so nobody can pass off an older release as a
-//! newer one, or one for another system.
+//! What GitHub says about the latest release: its version and the fingerprint of Aria's file.
+//! Whoever can publish releases on GitHub decides what an update is; there is no key of our own.
 
-use minisign_verify::{PublicKey, Signature};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub type Version = [u32; 3];
 
-const TARGET: &str = if cfg!(windows) {
-    "windows-x64"
-} else {
-    "linux-x64"
-};
+/// Aria's file in every release.
+pub const FILE: &str = "aria.exe";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    /// SHA-256 of the file, in small hexadecimal digits.
+    pub fingerprint: String,
+}
 
 pub fn version(s: &str) -> Option<Version> {
     let mut parts = s.split('.').map(|p| {
@@ -25,21 +29,51 @@ pub fn text([a, b, c]: Version) -> String {
     format!("{a}.{b}.{c}")
 }
 
-/// The signed part of the signature that says what the file is.
-pub fn comment(version: &str) -> String {
-    format!("aria {version} {TARGET}")
-}
+impl Release {
+    /// From GitHub's answer about the latest release.
+    pub fn from_github(answer: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Answer {
+            tag_name: String,
+            assets: Vec<Asset>,
+        }
+        #[derive(Deserialize)]
+        struct Asset {
+            name: String,
+            digest: Option<String>,
+        }
+        let answer: Answer = serde_json::from_slice(answer).ok()?;
+        let file = answer.assets.into_iter().find(|a| a.name == FILE)?;
+        let digest = file.digest?;
+        Self::new(
+            answer.tag_name.strip_prefix('v')?,
+            digest.strip_prefix("sha256:")?,
+        )
+    }
 
-/// Which version a signature claims to be for. Only `check` tells whether that is true.
-pub fn claimed(signature: &str) -> Option<Version> {
-    let signature = Signature::decode(signature).ok()?;
-    let words = signature.trusted_comment().strip_prefix("aria ")?;
-    version(words.strip_suffix(TARGET)?.strip_suffix(' ')?)
-}
+    /// From the note kept beside a download.
+    pub fn from_note(note: &str) -> Option<Self> {
+        let (version, fingerprint) = note.split_once(' ')?;
+        Self::new(version, fingerprint)
+    }
 
-/// The version of `file`, if the release key signed exactly this file as that version.
-pub fn check(key: &PublicKey, signature: &str, file: &[u8]) -> Option<Version> {
-    let decoded = Signature::decode(signature).ok()?;
-    key.verify(file, &decoded, false).ok()?;
-    claimed(signature)
+    pub fn note(&self) -> String {
+        format!("{} {}", text(self.version), self.fingerprint)
+    }
+
+    fn new(v: &str, fingerprint: &str) -> Option<Self> {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        let whole = fingerprint.len() == 64 && fingerprint.bytes().all(hex);
+        whole.then_some(Self {
+            version: version(v)?,
+            fingerprint: fingerprint.into(),
+        })
+    }
+
+    /// Whether `file` arrived whole and unchanged.
+    pub fn is(&self, file: &[u8]) -> bool {
+        let hex = |b: &u8| format!("{b:02x}");
+        let found: String = Sha256::digest(file).iter().map(hex).collect();
+        found == self.fingerprint
+    }
 }

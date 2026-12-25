@@ -60,11 +60,7 @@ If it is force-killed midway, check the Windows volume by hand.
 
 ## Releasing
 
-Only when the user asks. The key is made once, by the user, who chooses its password:
-
-```powershell
-cargo run -p aria-update --example release -- key        # secret in ~/.aria/release.key, public in app/update.pub
-```
+Only when the user asks. There is no release key: whoever can publish on the GitHub repository decides what an update is.
 
 For each release: raise `version` in `app/Cargo.toml`, build into its own folder without the names of this computer's folders, and test that file:
 
@@ -73,20 +69,18 @@ cargo build --release --target-dir target/publish --config "target.x86_64-pc-win
 $env:ARIA_BUILT = 'target/publish/release'; node tests/window.mjs
 ```
 
-Then the user signs it (asks for the password), and both files are published under the tag `v<version>`:
+Then publish the file, always named `aria.exe`, under the tag `v<version>`:
 
 ```powershell
-cargo run -p aria-update --example release -- sign target/publish/release/aria.exe
-cargo run -p aria-update --example release -- check target/publish/release/aria.exe
-gh release create v0.1.0 target/publish/release/aria.exe target/publish/release/aria.exe.minisig
+gh release create v0.1.1 target/publish/release/aria.exe
 ```
 
-Never release a build with the feature `test-updates`, never read or copy the secret key, and never lose it: installed copies accept no other.
+Never release a build with the feature `test-updates`.
 
 ## Conventions
 
 - Between two computers sound goes one way; the newest listener wins. The popover shows nothing the user can see already, and never moves or asks without need.
-- Updates install only on the user's click. Nothing is installed that the release key has not signed.
+- Updates install only on the user's click. Nothing is installed whose SHA-256 differs from the one GitHub gives for the release.
 
 - `crates/aria-core` makes no OS calls, so everything in it can be simulated.
 - `crates/aria-engine` holds what the app does, `crates/aria-platform` capture, playback, keys and discovery, `crates/aria-update` updates. `app/` only shows it. All wording is in `app/ui/strings.ts` and `app/src/tray.rs`.

@@ -234,6 +234,16 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 
 **Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
 
+## 2026-12-25: No release key
+
+**Decision, by the user:** no key, password or signature file, for whoever publishes or for anyone who uses Aria. Updates stay automatic. This replaces "Trust" and "The secret key" in "Updates from GitHub releases".
+
+- **How:** Aria asks GitHub's public API for the latest release, compares versions, downloads `aria.exe` over HTTPS and compares its SHA-256 with the one GitHub gives. It is compared again before installing. Older versions are never installed.
+- **What this protects from:** damaged or incomplete downloads, and changes on the way.
+- **What it does not:** anyone who can publish on the GitHub repository can install a program on every computer that runs Aria, after its user clicks "Update". The user was told this and chose it. Two-factor sign-in on the GitHub accounts that can publish is now the protection.
+- **Limits:** GitHub answers 60 such questions an hour for each internet address without signing in. Behind a shared VPN address a check can fail; Aria then tries again after an hour.
+- **Going from 0.1.0:** it accepts only signed releases, so 0.1.1 has to be copied by hand once.
+
 ## 2026-12-24: Updates from GitHub releases
 
 **Decision, by the user:** Aria updates itself to the latest release, with clear states and no surprises.

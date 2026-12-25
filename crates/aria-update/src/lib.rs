@@ -5,7 +5,7 @@
 mod http;
 pub mod release;
 
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -13,8 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
-use minisign_verify::PublicKey;
-use release::Version;
+use release::{FILE, Release, Version};
 use serde::Serialize;
 
 /// Starting Aria should not be slowed down by it.
@@ -25,8 +24,8 @@ const RETRY: Duration = Duration::from_secs(3600);
 /// How often to see whether sound has ended, so that a download may start.
 const QUIET: Duration = Duration::from_secs(30);
 const MOST: usize = 100 << 20;
-const FILE: &str = "aria.exe";
-const SIGNATURE: &str = "aria.exe.minisig";
+/// Kept beside a download: which release it is.
+const NOTE: &str = "aria.txt";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,7 +44,7 @@ pub enum Stage {
     Ready,
     Installing,
     Unreachable,
-    /// The download is not what the release key signed. It has been deleted.
+    /// The download is not the file that GitHub described. It has been deleted.
     Damaged,
     /// Aria's own file could not be replaced. The old version keeps working.
     NotInstalled,
@@ -67,10 +66,10 @@ pub struct Update {
 
 pub struct Options {
     pub version: &'static str,
-    /// The release key's public half, as minisign writes it. Without one there are no updates.
-    pub key: String,
-    /// The address of the releases page.
-    pub source: String,
+    /// The address that describes the latest release. Empty: never look for updates.
+    pub latest: String,
+    /// The address of the folder that holds a folder of files for each version.
+    pub files: String,
     /// Where to keep a download.
     pub folder: PathBuf,
     /// Aria's own file.
@@ -100,7 +99,7 @@ impl Shared {
 pub struct Updater {
     shared: Arc<Shared>,
     todo: Option<Sender<Do>>,
-    files: Option<(Files, PublicKey, Version)>,
+    files: Option<(Files, Version)>,
 }
 
 /// `busy` says whether sound is connected: a download could make it stutter.
@@ -113,9 +112,8 @@ pub fn start(options: Options, busy: impl Fn() -> bool + Send + 'static) -> Upda
         update: update.into(),
         cancel: false.into(),
     });
-    let key = PublicKey::decode(options.key.trim()).ok();
-    let (Some(key), Some(own), true) = (key, release::version(options.version), cfg!(windows))
-    else {
+    let possible = cfg!(windows) && !options.latest.is_empty();
+    let Some(own) = release::version(options.version).filter(|_| possible) else {
         return Updater {
             shared,
             todo: None,
@@ -131,7 +129,7 @@ pub fn start(options: Options, busy: impl Fn() -> bool + Send + 'static) -> Upda
         update.updated = files.old().exists();
         update.stage = Stage::Unknown;
         // Downloaded earlier, but not installed yet.
-        if let Some((_, v)) = files.downloaded(&key).filter(|(_, v)| *v > own) {
+        if let Some((_, v)) = files.downloaded().filter(|(_, v)| *v > own) {
             update.stage = Stage::Ready;
             update.next = release::text(v);
             update.later = files.later() == update.next;
@@ -141,18 +139,18 @@ pub fn start(options: Options, busy: impl Fn() -> bool + Send + 'static) -> Upda
     let worker = Worker {
         shared: shared.clone(),
         files: files.clone(),
-        key: key.clone(),
         own,
-        source: options.source,
+        latest: options.latest,
+        source: options.files,
         busy: Box::new(busy),
-        signature: String::new(),
+        release: None,
         declined: false,
     };
     thread::spawn(move || worker.run(&orders));
     Updater {
         shared,
         todo: Some(todo),
-        files: Some((files, key, own)),
+        files: Some((files, own)),
     }
 }
 
@@ -195,7 +193,7 @@ impl Updater {
 
     /// Puts the new version in the place of this one. If true, Aria must now restart.
     pub fn install(&self) -> bool {
-        let Some((files, key, own)) = &self.files else {
+        let Some((files, own)) = &self.files else {
             return false;
         };
         {
@@ -206,7 +204,7 @@ impl Updater {
             update.stage = Stage::Installing;
         }
         // Checked again, because it has been lying on the disk.
-        let stage = match files.downloaded(key).filter(|(_, v)| v > own) {
+        let stage = match files.downloaded().filter(|(_, v)| v > own) {
             None => Stage::Damaged,
             Some((file, _)) => match files.replace(&file) {
                 Ok(()) => return true,
@@ -237,15 +235,15 @@ impl Files {
         fs::read_to_string(self.folder.join("later")).unwrap_or_default()
     }
 
-    fn downloaded(&self, key: &PublicKey) -> Option<(Vec<u8>, Version)> {
-        let signature = fs::read_to_string(self.folder.join(SIGNATURE)).ok()?;
+    fn downloaded(&self) -> Option<(Vec<u8>, Version)> {
+        let note = fs::read_to_string(self.folder.join(NOTE)).ok()?;
+        let release = Release::from_note(&note)?;
         let file = fs::read(self.folder.join(FILE)).ok()?;
-        let version = release::check(key, &signature, &file)?;
-        Some((file, version))
+        release.is(&file).then_some((file, release.version))
     }
 
     fn discard(&self) {
-        for name in [FILE, SIGNATURE] {
+        for name in [FILE, NOTE] {
             let _ = fs::remove_file(self.folder.join(name));
         }
     }
@@ -283,12 +281,12 @@ fn gone(file: &Path) -> Result<()> {
 struct Worker {
     shared: Arc<Shared>,
     files: Files,
-    key: PublicKey,
     own: Version,
+    latest: String,
     source: String,
     busy: Box<dyn Fn() -> bool + Send>,
-    /// Of the version that is available.
-    signature: String,
+    /// The one that is available.
+    release: Option<Release>,
     /// The user cancelled its download, so only the user starts it again.
     declined: bool,
 }
@@ -350,10 +348,10 @@ impl Worker {
             .filter(|_| ready)
             .unwrap_or(self.own);
         match found {
-            Ok(Some((version, signature))) if version > known => {
-                let next = release::text(version);
+            Ok(Some(release)) if release.version > known => {
+                let next = release::text(release.version);
                 self.declined &= update.next == next;
-                self.signature = signature;
+                self.release = Some(release);
                 update.later = self.files.later() == next;
                 update.next = next;
                 update.stage = Stage::Available;
@@ -369,33 +367,29 @@ impl Worker {
         DAILY
     }
 
-    /// The signature is small and names the version, so it doubles as the announcement.
-    /// It is only believed once the file itself has been checked.
-    fn latest(&self) -> Result<Option<(Version, String)>> {
-        let mut bytes = Vec::new();
-        let url = format!("{}/latest/download/{SIGNATURE}", self.source);
-        let result = get(&url, 4096, |piece, _| {
-            bytes.extend_from_slice(piece);
+    fn latest(&self) -> Result<Option<Release>> {
+        let mut answer = Vec::new();
+        let result = get(&self.latest, 1 << 20, |piece, _| {
+            answer.extend_from_slice(piece);
             Ok(())
         });
         match result {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None), // nothing released yet
             other => other?,
         }
-        let signature = String::from_utf8(bytes).map_err(Error::other)?;
-        let version = release::claimed(&signature).ok_or(ErrorKind::InvalidData)?;
-        Ok(Some((version, signature)))
+        let release = Release::from_github(&answer).ok_or(ErrorKind::InvalidData)?;
+        Ok(Some(release))
     }
 
     fn download(&mut self, asked: bool) {
+        let Some(release) = &self.release else { return };
         self.shared.cancel.store(false, SeqCst);
-        let version = {
+        {
             let mut update = self.shared.lock();
             update.stage = Stage::Downloading;
             update.percent = 0;
-            update.next.clone()
-        };
-        let result = self.fetch(&version, asked);
+        }
+        let result = self.fetch(release, asked);
         let cancelled = self.shared.cancel.load(SeqCst);
         let mut update = self.shared.lock();
         update.stage = match result {
@@ -414,13 +408,13 @@ impl Worker {
         }
     }
 
-    /// Whether the file is what the release key signed.
-    fn fetch(&self, version: &str, asked: bool) -> Result<bool> {
+    /// Whether the file is the one that GitHub described.
+    fn fetch(&self, release: &Release, asked: bool) -> Result<bool> {
         fs::create_dir_all(&self.files.folder)?;
         self.files.discard();
         let mut file = fs::File::create(self.files.folder.join(FILE))?;
         let mut done = 0;
-        let url = format!("{}/download/v{version}/{FILE}", self.source);
+        let url = format!("{}/v{}/{FILE}", self.source, release::text(release.version));
         get(&url, MOST, |piece, whole| {
             if self.shared.cancel.load(SeqCst) || !asked && (self.busy)() {
                 return Err(ErrorKind::Interrupted.into());
@@ -430,9 +424,8 @@ impl Worker {
             file.write_all(piece)
         })?;
         drop(file);
-        fs::write(self.files.folder.join(SIGNATURE), &self.signature)?;
-        let checked = self.files.downloaded(&self.key);
-        Ok(checked.is_some_and(|(_, v)| release::text(v) == version))
+        fs::write(self.files.folder.join(NOTE), release.note())?;
+        Ok(self.files.downloaded().is_some())
     }
 }
 

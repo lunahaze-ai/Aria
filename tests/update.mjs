@@ -3,8 +3,9 @@
 //   cargo build --release -p aria --features test-updates --target-dir target/update-test
 //   node tests/update.mjs [folder for pictures]
 //
-// It works on a copy, with a throwaway key. Do not release that build: it trusts any key it is given.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+// It works on a copy. Do not release that build: it takes updates from any server it is given.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -23,8 +24,7 @@ rmSync(data, { recursive: true, force: true });
 copyFileSync(join(built, "aria.exe"), exe);
 copyFileSync(exe, release);
 writeFileSync(release, Buffer.concat([readFileSync(exe), Buffer.from("newer")])); // still runs
-const signer = ["run", "-q", "-p", "aria-update", "--example", "release", "--", "test", release, "9.8.7"];
-const key = execFileSync("cargo", signer, { encoding: "utf8" });
+const digest = `sha256:${createHash("sha256").update(readFileSync(release)).digest("hex")}`;
 
 let released = false;
 let damaged = false;
@@ -33,8 +33,8 @@ const asked = [];
 const server = createServer(async (request, answer) => {
   asked.push(request.url);
   if (!released) return answer.writeHead(404).end();
-  if (request.url === "/latest/download/aria.exe.minisig") {
-    return answer.end(readFileSync(`${release}.minisig`));
+  if (request.url === "/latest") {
+    return answer.end(JSON.stringify({ tag_name: "v9.8.7", assets: [{ name: "aria.exe", digest }] }));
   }
   if (request.url !== "/download/v9.8.7/aria.exe") return answer.writeHead(404).end();
   const file = readFileSync(release);
@@ -57,7 +57,6 @@ const env = {
   ARIA_STAY_OPEN: "1",
   TMP: temp,
   TEMP: temp,
-  ARIA_UPDATE_KEY: key,
   ARIA_UPDATE_SOURCE: `http://127.0.0.1:${server.address().port}`,
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG}`,
 };

@@ -1,25 +1,4 @@
-use std::io::Cursor;
-
-use minisign::{KeyAlgorithm, KeyPair};
-
 use super::*;
-
-fn keys() -> (KeyPair, PublicKey) {
-    let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-    let key = PublicKey::decode(&pair.pk.to_box().unwrap().to_string()).unwrap();
-    (pair, key)
-}
-
-fn sign(pair: &KeyPair, file: &[u8], comment: &str) -> String {
-    let signed = minisign::sign(
-        Some(&pair.pk),
-        &pair.sk,
-        Cursor::new(file),
-        Some(comment),
-        None,
-    );
-    signed.unwrap().to_string()
-}
 
 #[test]
 fn only_plain_versions_count() {
@@ -39,41 +18,49 @@ fn only_plain_versions_count() {
     assert!(release::version("0.10.0") > release::version("0.9.9"));
 }
 
+/// SHA-256 of "new".
+const NEW: &str = "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437";
+
+fn answer(tag: &str, name: &str, digest: &str) -> String {
+    format!(
+        r#"{{"tag_name":"{tag}","body":"{{}}","assets":[{{"name":"other","digest":null}},
+        {{"name":"{name}","size":3,"digest":{digest}}}]}}"#
+    )
+}
+
 #[test]
-fn only_the_release_key_makes_an_update() {
-    let (pair, key) = keys();
-    let good = sign(&pair, b"new", &release::comment("0.2.0"));
-    assert_eq!(release::check(&key, &good, b"new"), Some([0, 2, 0]));
-    assert_eq!(release::check(&key, &good, b"changed"), None);
-    // An old release dressed up as a newer one.
-    let raised = good.replace("aria 0.2.0", "aria 9.2.0");
-    assert_eq!(release::claimed(&raised), Some([9, 2, 0]));
-    assert_eq!(release::check(&key, &raised, b"new"), None);
-    let other = sign(&keys().0, b"new", &release::comment("0.2.0"));
-    assert_eq!(release::check(&key, &other, b"new"), None);
-    for comment in [
-        "aria 0.2.0 other-x64",
-        "aria 0.2.0",
-        "",
-        "0.2.0 windows-x64",
+fn githubs_answer_names_version_and_fingerprint() {
+    let digest = format!(r#""sha256:{NEW}""#);
+    let read = |a: &str| Release::from_github(a.as_bytes());
+    let good = read(&answer("v0.2.0", "aria.exe", &digest)).unwrap();
+    assert_eq!(good.version, [0, 2, 0]);
+    assert!(good.is(b"new") && !good.is(b"changed") && !good.is(b""));
+    assert_eq!(Release::from_note(&good.note()), Some(good));
+    for bad in [
+        answer("0.2.0", "aria.exe", &digest),
+        answer("v0.2", "aria.exe", &digest),
+        answer("v0.2.0/..", "aria.exe", &digest),
+        answer("v0.2.0", "aria.zip", &digest),
+        answer("v0.2.0", "aria.exe", "null"),
+        answer("v0.2.0", "aria.exe", r#""sha256:""#),
+        answer("v0.2.0", "aria.exe", &format!(r#""md5:{NEW}""#)),
+        "{}".into(),
+        String::new(),
     ] {
-        assert_eq!(
-            release::check(&key, &sign(&pair, b"new", comment), b"new"),
-            None,
-            "{comment}"
-        );
+        assert_eq!(read(&bad), None, "{bad}");
     }
 }
 
 #[test]
-fn damaged_signatures_do_no_harm() {
-    let good = sign(&keys().0, b"new", &release::comment("0.2.0"));
+fn damaged_answers_do_no_harm() {
+    let good = answer("v0.2.0", "aria.exe", &format!(r#""sha256:{NEW}""#));
     for i in 0..good.len() {
-        let _ = release::claimed(&good[..i]);
+        let _ = Release::from_github(&good.as_bytes()[..i]);
         let mut bytes = good.clone().into_bytes();
-        for b in [0, b'\n', b'=', 0x7f] {
+        for b in [0, b'"', b'{', 0xff] {
             bytes[i] = b;
-            let _ = release::claimed(&String::from_utf8_lossy(&bytes));
+            let _ = Release::from_github(&bytes);
+            let _ = Release::from_note(&String::from_utf8_lossy(&bytes));
         }
     }
 }
@@ -111,16 +98,26 @@ fn github_answers() {
         |_, _| Ok(()),
     );
     assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
-    // Someone else's release: a redirect to another server, and a signature to read.
-    let url =
-        "https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11.tar.gz.minisig";
+    // Aria's own latest release: described by one server, then downloaded from another.
     let mut bytes = Vec::new();
-    get(url, 4096, |piece, _| {
+    let latest = "https://api.github.com/repos/lunahaze-ai/Aria/releases/latest";
+    get(latest, 1 << 20, |piece, _| {
         bytes.extend_from_slice(piece);
         Ok(())
     })
     .unwrap();
-    assert!(bytes.starts_with(b"untrusted comment"));
-    let tight = get(url, 10, |_, _| Ok(()));
+    let release = Release::from_github(&bytes).unwrap();
+    let url = format!(
+        "{releases}/download/v{}/{FILE}",
+        release::text(release.version)
+    );
+    let mut file = Vec::new();
+    get(&url, MOST, |piece, _| {
+        file.extend_from_slice(piece);
+        Ok(())
+    })
+    .unwrap();
+    assert!(release.is(&file));
+    let tight = get(&url, 10, |_, _| Ok(()));
     assert_eq!(tight.unwrap_err().kind(), ErrorKind::FileTooLarge);
 }
