@@ -66,11 +66,19 @@ Only when the user asks. The key is made once, by the user, who chooses its pass
 cargo run -p aria-update --example release -- key        # secret in ~/.aria/release.key, public in app/update.pub
 ```
 
-For each release: raise `version` in `app/Cargo.toml`, build `-p aria`, then sign (asks for the password) and publish both files under the tag `v<version>`:
+For each release: raise `version` in `app/Cargo.toml`, build into its own folder without the names of this computer's folders, and test that file:
 
 ```powershell
-cargo run -p aria-update --example release -- sign target/release/aria.exe
-gh release create v0.1.0 target/release/aria.exe target/release/aria.exe.minisig
+cargo build --release --target-dir target/publish --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$HOME=home']" -p aria -p aria-cli
+$env:ARIA_BUILT = 'target/publish/release'; node tests/window.mjs
+```
+
+Then the user signs it (asks for the password), and both files are published under the tag `v<version>`:
+
+```powershell
+cargo run -p aria-update --example release -- sign target/publish/release/aria.exe
+cargo run -p aria-update --example release -- check target/publish/release/aria.exe
+gh release create v0.1.0 target/publish/release/aria.exe target/publish/release/aria.exe.minisig
 ```
 
 Never release a build with the feature `test-updates`, never read or copy the secret key, and never lose it: installed copies accept no other.

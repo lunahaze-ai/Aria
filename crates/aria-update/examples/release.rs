@@ -1,7 +1,9 @@
-//! For whoever publishes Aria. `key` once makes the release key; `sign` signs a build.
+//! For whoever publishes Aria. `key` once makes the release key; `sign` signs a build; `check`
+//! looks at a signed build the way installed copies will.
 //!
 //!   cargo run -p aria-update --example release -- key
-//!   cargo run -p aria-update --example release -- sign target/release/aria.exe
+//!   cargo run -p aria-update --example release -- sign target/publish/release/aria.exe
+//!   cargo run -p aria-update --example release -- check target/publish/release/aria.exe
 //!
 //! The secret half is protected by a password and stays outside the project. Whoever has both can
 //! install programs on every computer that runs Aria; without them no update can be published.
@@ -51,13 +53,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             sign(&key.into_secret_key(None)?, file, version)?;
             println!("Signed as {version}: {file}.minisig");
         }
+        ["check", file] => {
+            let public = fs::read_to_string(project.join("app/update.pub"))?;
+            let key = minisign_verify::PublicKey::decode(&public)?;
+            let signature = fs::read_to_string(format!("{file}.minisig"))?;
+            let version = release::check(&key, &signature, &fs::read(file)?)
+                .ok_or("installed copies would refuse this file")?;
+            println!("Installed copies accept this as {}", release::text(version));
+        }
         // For tests/update.mjs: a throwaway key that is never written down.
         ["test", file, version] => {
             let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519)?;
             sign(&pair.sk, file, version)?;
             print!("{}", pair.pk.to_box()?);
         }
-        _ => return Err("use: key | sign FILE".into()),
+        _ => return Err("use: key | sign FILE | check FILE".into()),
     }
     Ok(())
 }

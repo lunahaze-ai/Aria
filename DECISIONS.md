@@ -244,6 +244,7 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 - **The secret key** is made by whoever publishes, with a password, outside the project. Until `app/update.pub` holds a key, updates are off.
 - **Network:** WinHTTP. It uses Windows' proxy and certificates, and needs neither `tokio` nor `mio` (see "Avoid event-driven socket libraries"), which Tauri's own updater would bring. GitHub sees the computer's address and the name "Aria", nothing else.
 - **Replacing:** the running file is renamed to `aria.old.exe`, the new one takes its name, Aria restarts, and the new one deletes the old. If any step fails, the old one stays. The path stays the same, so a firewall rule for it should still apply.
+- **Builds for others** replace this computer's folder names (`--remap-path-prefix`). Without that, the compiler left the Windows user name in the file 416 times; with it, none were found.
 - **Limits:** Windows only. If a signed release cannot start, going back is by hand. There is no check for metered connections.
 
 **Evidence:** `tests/update.mjs` takes the real app through every state with a local server: no release, damaged download, cancel, later, blocked install, install and restart. Passed. The unit tests refuse changed files, other keys, raised versions and other systems. Reading from the real GitHub worked with the VPN connected. A real release has not been tried, since there is none.
