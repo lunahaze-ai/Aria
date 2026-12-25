@@ -118,7 +118,7 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 ## 2026-12-24: Adaptive jitter buffer and drift correction
 
 **Choice:** one `JitterBuffer` per remote computer, in `aria-core`, which makes no OS calls. The network thread hands packets to the audio callback through an `rtrb` ring, and the callback owns the buffer.
-- **Target delay:** 99th percentile of arrival jitter over 10 s, plus the largest recent request from the output device, plus 3 ms. Limited to 15-120 ms. Starts at 40 ms.
+- **Target delay:** 99th percentile of arrival jitter over 10 s, plus the largest recent request from the output device, plus 3 ms. Limited to 15-120 ms (later 200, see "The delay limit is 200 ms"). Starts at 40 ms.
 - **Growing:** at once when a packet arrives later than the target allows. (Later extended, see "The buffer remembers Wi-Fi's bad moments".) **Shrinking:** after 30 s without trouble (10 s at the start), then slowly, by playing up to 300 ppm faster. During digital silence, extra delay is cut out directly.
 - **Gaps:** the last 5 ms is repeated, fading to silence within 20 ms, then blended into the real sound.
 - **Backlogs:** sound more than 180 ms late is skipped. Sound that piled up while nothing was playing is skipped to the target.
@@ -220,6 +220,56 @@ The user chose to start Phase 1 while a real Linux computer and Windows 10 are s
 **Still to do in Phase 2**
 - Ending a link at once when its computer is forgotten.
 - Coverage-guided fuzzing, a check of dependencies for known vulnerabilities, and a review by someone who knows security.
+
+## 2026-12-24: Sharing real sound
+
+**Choice**
+- `share <name>` sends everything the computer plays. It first names the other computer and says what is included. Anything but a clear yes sends nothing, and capture does not even start.
+- While it runs, one line in the window says "SHARING ALL SOUND", with the time, the sound level and how to stop. A separate thread draws it, so a paused window cannot hold up the sound.
+- `send` stays as the test-tone command.
+- Ordinary loopback delivers nothing while the PC is silent, which the listener would take for network trouble. So `share` plays digital silence itself, which keeps the capture running. Sending that silence costs bandwidth until silence suppression exists.
+- It follows the default output within about a second, and waits if there is none.
+- `share` refuses to run while `listen` runs on the same computer, and the other way round. In two separate programs the received sound would be sent back out. Doing both at once needs the role switching to be used inside one program.
+
+**Evidence on one PC, over 127.0.0.1:** `stream-suite share`. Answering no sent 0 samples. After a yes, 6.0 s arrived with 0 packets lost, and known noise from another app matched the source throughout. No packet came before the answer.
+
+**Not tested:** two real computers, the notice in a real window, Ctrl+C, and changing or unplugging the output while sharing. Protected content may be silent.
+
+## 2026-12-24: The delay limit is 200 ms
+
+**Choice, by the user:** the target delay may grow to 200 ms instead of 120. Aria skips ahead only beyond 260 ms instead of 180.
+
+**Evidence**
+- The recording of real Wi-Fi: 7 faults in 3.3 minutes instead of 19, with a median delay of 199 ms instead of 120.
+- Simulated rough Wi-Fi: 18 faults an hour instead of 64, at a median of 192 ms. Good Wi-Fi is unchanged (9 an hour, 53 ms). On typical Wi-Fi the median is unchanged (92 ms), and the 95th percentile rises from 120 to 160 ms.
+- One PC: delay in the first seconds is unchanged (106.2 ms).
+
+**Costs**
+- On uneven Wi-Fi this breaks the brief's goals (median 60 ms, 95th percentile 100 ms), and video on the other computer runs visibly ahead of its sound.
+- After trouble, 200 ms takes about 10 minutes of unbroken sound to shrink again. The time allowed in one test was raised from 6 to 11 minutes for this. Silence removes the extra at once.
+
+**Still not enough:** 7 faults in 3.3 minutes is far above 1 an hour. The cause of the regular 5 s delays still has to be found.
+
+## 2026-12-24: Real Wi-Fi delays, measured
+
+**Run:** `share` from the other computer (Wi-Fi) to the development PC (cable). 3.3 minutes of sound of a planned 10. Encrypted sharing by the user's command worked between the two.
+
+**Result:** 19 faults in 3.3 minutes, far above 1 an hour. Not one packet was lost. They were only late: 14 ms for the middle packet, 89 ms for the latest 1%, 366 ms at worst.
+
+**`replay` can be trusted for this:** after 2.6 minutes it counted 14 faults, the same as the live run. The recording is kept outside git, in `target/wifi-real.txt`.
+
+**The delays have a rhythm.** The 61 moments with a wait over 60 ms gather every 5.1 s (strength 0.57, where chance gives about 0.22). Congestion alone would not do that. A regular activity on the sending computer is suspected, such as scanning for Wi-Fi networks, power saving or VPN software. **Not confirmed.** The router answered the development PC in 1 ms, with one reply over 50 ms in 35 s, so that side looks fine.
+
+**A higher limit helps but does not solve it** (same recording, first 2.9 minutes):
+
+| Highest delay | Faults |
+|---|---|
+| 120 ms (then) | 17 |
+| 160 ms | 9 |
+| 200 ms | 7 |
+| 300 ms | 5 |
+
+**Next:** find the cause on the sending computer before changing the limit.
 
 ## 2026-12-24: Finding computers by name
 

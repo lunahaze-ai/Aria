@@ -12,7 +12,8 @@ const BLOCK_PERIOD_MS: f64 = 5_000.0;
 const EVERY: usize = 20; // refresh the statistics every 100 ms
 
 pub const MIN_MS: f64 = 15.0;
-pub const MAX_MS: f64 = 120.0;
+/// Only an uneven network gets this far. Real Wi-Fi needed it; see DECISIONS.md.
+pub const MAX_MS: f64 = 200.0;
 /// Until the network has been observed.
 const START_MS: f64 = 40.0;
 const MARGIN_MS: f64 = 3.0;

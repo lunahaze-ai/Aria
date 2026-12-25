@@ -8,6 +8,8 @@ mod listen;
 #[cfg(windows)]
 mod roles;
 #[cfg(windows)]
+mod share;
+#[cfg(windows)]
 mod stream;
 #[cfg(windows)]
 mod win;
@@ -23,12 +25,13 @@ const USAGE: &str = "usage:
   aria-cli paired                       list paired computers
   aria-cli forget <number>              unpair one
   aria-cli listen [seconds] [local ip] [file]
-                                        play test tones sent by up to four paired computers,
+                                        play the sound of up to four paired computers,
                                         and save when each packet arrived
   aria-cli replay <file>                try the playback buffer on saved arrival times
+  aria-cli share <name or address> [seconds]   Windows: share ALL sound of this computer, after a yes
   aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix|share]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;
@@ -52,12 +55,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some(&"replay") if args.len() == 2 => listen::replay(args[1]),
         Some(&"listen") if args.len() <= 4 => {
             let ip = args.get(2).copied().unwrap_or("0.0.0.0");
+            #[cfg(windows)]
+            let _claim = share::claim(false)?;
             println!("listening on {ip}, TCP and UDP port {PORT}");
             let identity = Arc::new(keys::store()?.identity()?);
             let server = Server::open(ip.parse()?, PORT, identity, keys::is_paired)?;
             // Only when others can reach it.
             let _announcement = (ip == "0.0.0.0").then(keys::announce);
             listen::run(server, secs(1)?, args.get(3).copied(), keys::name_of)
+        }
+        #[cfg(windows)]
+        Some(&"share") if (2..=3).contains(&args.len()) => {
+            win::init_com()?;
+            let secs = args.get(2).map(|s| s.parse()).transpose()?;
+            share::run(args[1], secs)
         }
         #[cfg(windows)]
         Some(&"send") if (2..=4).contains(&args.len()) => {

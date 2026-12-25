@@ -202,7 +202,10 @@ impl Player {
 /// would have done on that network.
 pub fn replay(path: &str) -> Result<(), Box<dyn Error>> {
     let mut packets = Vec::new();
-    for line in std::fs::read_to_string(path)?.lines() {
+    let text = std::fs::read_to_string(path)?;
+    // The last line is cut off if listening was stopped early.
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    for line in whole.lines() {
         let n: Vec<i64> = line.split(' ').map(str::parse).collect::<Result<_, _>>()?;
         let [channel, first, seq, at] = n[..] else {
             return Err("not a file of arrival times".into());

@@ -428,15 +428,16 @@ fn one_stall_is_one_dropout() {
 fn a_network_that_becomes_slower_for_good_is_accepted() {
     for ms in [50.0, 110.0, 250.0] {
         let o = run(&Net {
-            secs: 420.0,
+            secs: 700.0,
             slower: Some((30.0, ms)),
             ..Net::default()
         });
         println!("{ms}: {:?} silent {}", o.stats, o.silent_ms);
         assert!(o.stats.underruns + o.stats.skips <= 3);
         assert!(o.silent_ms < 330.0 + ms, "{}", o.silent_ms);
-        // The extra delay goes away slowly, because faster would be heard.
-        assert!(delay_range(&o, 400.0).1 < 40.0);
+        // The extra delay goes away slowly, because faster could be heard: 200 ms takes
+        // about ten minutes.
+        assert!(delay_range(&o, 680.0).1 < 40.0);
     }
 }
 
@@ -524,7 +525,7 @@ fn wifi_report() {
                 std::thread::spawn(move || {
                     let net = wifi(0.5, every, least, more, seed);
                     // Nothing can cover a moment longer than the limit allows.
-                    let hopeless = net.stalls.iter().filter(|s| s.1 - s.0 > 0.105).count();
+                    let hopeless = net.stalls.iter().filter(|s| s.1 - s.0 > 0.185).count();
                     (run(&net), hopeless)
                 })
             })

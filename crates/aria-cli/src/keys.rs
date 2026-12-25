@@ -143,14 +143,19 @@ pub fn pair(address: Option<&str>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn ask(pending: Pending, name: &str) -> Result<PublicKey, Box<dyn Error>> {
-    let (left, right) = pending.digits().split_at(3);
-    println!("\n  {name}   {left} {right}\n");
-    print!("Does the other computer show the same number? You have 60 seconds. [yes/no] ");
+/// Anything but a clear yes is a no.
+pub fn yes(question: &str) -> Result<bool, Box<dyn Error>> {
+    print!("{question}");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+    Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn ask(pending: Pending, name: &str) -> Result<PublicKey, Box<dyn Error>> {
+    let (left, right) = pending.digits().split_at(3);
+    println!("\n  {name}   {left} {right}\n");
+    let yes = yes("Does the other computer show the same number? You have 60 seconds. [yes/no] ")?;
     if yes {
         println!("waiting for the answer on the other computer");
     }

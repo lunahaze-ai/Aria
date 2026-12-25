@@ -8,13 +8,13 @@ use rubato::{
     WindowFunction,
 };
 
-use crate::timing::{Arrivals, Speed};
+use crate::timing::{Arrivals, MAX_MS, Speed};
 use crate::{Block, FRAMES, SAMPLES};
 
 const SLOTS: u64 = 256; // 1.28 s of packets
 const FADE_BLOCKS: u32 = 4; // a gap fades to silence within 20 ms
 /// Far beyond any target: skip ahead instead of playing very late sound.
-const TOO_LATE_MS: f64 = 180.0;
+const TOO_LATE_MS: f64 = MAX_MS + 60.0;
 /// With nothing arriving for this long, the next packet starts afresh.
 const RESTART_US: i64 = 500_000;
 /// After running out, resume only once this much sound is ready, or half the target if that is

@@ -304,6 +304,81 @@ impl Drop for Recorder {
     }
 }
 
+/// Ordinary loopback of the default output that also runs while nothing plays.
+///
+/// On its own it delivers nothing then, which the listener would take for network trouble. So
+/// this plays silence of its own, which keeps the output running.
+pub struct Tap {
+    device: String,
+    recorder: Recorder,
+    quiet: IAudioClient,
+    render: IAudioRenderClient,
+    size: u32,
+}
+
+impl Tap {
+    pub fn open() -> Result<Self> {
+        unsafe {
+            let output = default_output()?;
+            let quiet: IAudioClient = output.Activate(CLSCTX_ALL, None)?;
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+            let room = 5_000_000; // 0.5 s
+            quiet.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, room, 0, &format(), None)?;
+            let this = Self {
+                device: id(&output)?,
+                recorder: Recorder::start(output.Activate(CLSCTX_ALL, None)?)?,
+                render: quiet.GetService()?,
+                size: quiet.GetBufferSize()?,
+                quiet,
+            };
+            this.refill()?;
+            this.quiet.Start()?;
+            Ok(this)
+        }
+    }
+
+    fn refill(&self) -> Result<()> {
+        unsafe {
+            let free = self.size - self.quiet.GetCurrentPadding()?;
+            if free > self.size / 2 {
+                self.render.GetBuffer(free)?;
+                let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+                self.render.ReleaseBuffer(free, silent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for sound and passes it on. Fails once the output is gone.
+    pub fn read(&mut self, mut sink: impl FnMut(&[f32])) -> Result<()> {
+        self.recorder.wait();
+        self.refill()?;
+        self.recorder.drain(|_, samples| sink(samples))
+    }
+
+    /// Whether this is still the output that Windows plays to.
+    pub fn is_default(&self) -> bool {
+        default_output()
+            .and_then(|d| id(&d))
+            .is_ok_and(|now| now == self.device)
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        let _ = unsafe { self.quiet.Stop() };
+    }
+}
+
+fn id(device: &IMMDevice) -> Result<String> {
+    unsafe {
+        let text = device.GetId()?;
+        let id = String::from_utf16_lossy(text.as_wide());
+        CoTaskMemFree(Some(text.0.cast()));
+        Ok(id)
+    }
+}
+
 /// Feeds interleaved 48 kHz stereo to `sink` for `secs`; returns the number of gaps.
 pub fn capture(client: &IAudioClient, secs: f64, mut sink: impl FnMut(&[f32])) -> Result<u32> {
     capture_while(client, secs, |samples| {

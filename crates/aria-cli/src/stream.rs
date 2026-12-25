@@ -1,6 +1,7 @@
 //! Windows sender and the single-PC streaming measurement.
 
 use std::error::Error;
+use std::io::Write;
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use aria_core::{FRAMES, SAMPLES};
 use aria_net::connection::Identity;
-use aria_net::link::{Server, Status, Transmitter};
+use aria_net::link::{Heard, Server, Status, Transmitter};
 use aria_platform::store::{Paired, Store};
 use windows::Win32::Media::Audio::IAudioClient;
 use windows::Win32::Media::Audio::{
@@ -25,8 +26,8 @@ use crate::win::{self, Killed, OTHER_HZ, TONE_DBFS};
 type Outcome = Result<(), Box<dyn Error>>;
 
 /// Cuts captured sound into packets and sends them over an encrypted link.
-struct Sender {
-    link: Transmitter,
+pub struct Sender {
+    pub link: Transmitter,
     audio: [i16; SAMPLES],
     fill: usize,
     packets: u64,
@@ -36,7 +37,7 @@ struct Sender {
 }
 
 impl Sender {
-    fn new(link: Transmitter) -> Self {
+    pub fn new(link: Transmitter) -> Self {
         Self {
             link,
             audio: [0; SAMPLES],
@@ -48,7 +49,7 @@ impl Sender {
         }
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    pub fn push(&mut self, samples: &[f32]) {
         let now = Instant::now();
         if let Some(last) = self.last.replace(now) {
             self.longest = self.longest.max(now - last);
@@ -66,7 +67,7 @@ impl Sender {
         }
     }
 
-    fn report(&self) {
+    pub fn report(&self) {
         println!(
             "sender: packets={} not sent={} longest pause={:.1} ms",
             self.packets,
@@ -76,9 +77,8 @@ impl Sender {
     }
 }
 
-/// Sends to a paired computer. Until there is a proper way to choose what is shared, this
-/// captures only the test-tone child process, never the user's other sound.
-pub fn send_test_tone(who: &str, secs: f64, high: bool) -> Outcome {
+/// Opens a link to a paired computer, by name or address.
+pub fn connect(who: &str) -> Result<Transmitter, Box<dyn Error>> {
     let identity = Arc::new(keys::store()?.identity()?);
     let expected = keys::may_answer(who)?;
     let mut link = Err(aria_net::Error::TimedOut);
@@ -88,7 +88,12 @@ pub fn send_test_tone(who: &str, secs: f64, high: bool) -> Outcome {
             break;
         }
     }
-    let link = link.map_err(|e| format!("could not send to {who}: {e}"))?;
+    Ok(link.map_err(|e| format!("could not send to {who}: {e}"))?)
+}
+
+/// Sends only the test-tone child process, never the user's other sound. For that, see `share`.
+pub fn send_test_tone(who: &str, secs: f64, high: bool) -> Outcome {
+    let link = connect(who)?;
     let (name, hz) = if high {
         ("other", win::OWN_HZ)
     } else {
@@ -339,7 +344,7 @@ impl Drop for TestKeys {
     }
 }
 
-/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled" or "mix".
+/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled", "mix" or "share".
 pub fn suite(only: Option<&str>) -> Outcome {
     let wanted = |name| only.is_none_or(|o| o == name);
     if wanted("tone") {
@@ -365,6 +370,9 @@ pub fn suite(only: Option<&str>) -> Outcome {
     }
     if wanted("mix") {
         mix_test()?;
+    }
+    if wanted("share") {
+        share_test()?;
     }
     Ok(())
 }
@@ -659,6 +667,66 @@ fn mix_test() -> Outcome {
 }
 
 /// Measures the delay over the last 8.5 s of `secs`.
+fn share_test() -> Outcome {
+    println!("[7] share: nothing without a yes, then all sound exactly, silence included");
+    println!("    (sound from your other apps makes this test fail)");
+    let keys = TestKeys::new()?;
+    let sender = *keys.0[1].identity()?.public();
+    let here = std::net::Ipv4Addr::LOCALHOST.into();
+    let identity = Arc::new(keys.0[0].identity()?);
+    // Receives without playing: playing it on this same PC would echo.
+    let mut server = Server::open(here, crate::PORT, identity, move |k| *k == sender)?;
+    let mut share = |answer: &str, secs: f64, noise: bool| -> Result<_, Box<dyn Error>> {
+        let mut child = win::me(&["share", "127.0.0.1", &secs.to_string()])
+            .env(PROFILE, TEST_KEYS[1])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("no input")?;
+        let mut child = Killed(child);
+        let start = Instant::now();
+        let (mut before, mut heard, mut answered) = (0, Vec::new(), false);
+        let (mut source, mut next, mut lost) = (None, 0, 0);
+        while start.elapsed().as_secs_f64() < secs + 2.0 {
+            if !answered && start.elapsed().as_secs_f64() > 1.0 {
+                writeln!(stdin, "{answer}")?;
+                answered = true;
+            }
+            if noise && source.is_none() && start.elapsed().as_secs_f64() > 3.0 {
+                source = Some(Killed(win::me(&["tone", "noise", "3"]).spawn()?));
+            }
+            if let Heard::Audio { packet, .. } = server.receive() {
+                before += !answered as usize;
+                lost += packet.seq.saturating_sub(next);
+                next = packet.seq + 1;
+                heard.extend(packet.audio.iter().step_by(2).map(|s| *s as f32 / 32768.0));
+            }
+        }
+        let ok = child.0.wait()?.success();
+        Ok((before, heard, lost, ok))
+    };
+    let (_, refused, _, ok) = share("no", 1.0, false)?;
+    println!("answered no: {} samples sent", refused.len());
+    let mut pass = ok && refused.is_empty();
+    let (before, x, lost, ok) = share("yes", 6.0, true)?;
+    let secs = x.len() as f64 / 48_000.0;
+    let begin = x.iter().position(|s| *s != 0.0).unwrap_or(0);
+    let end = x.iter().rposition(|s| *s != 0.0).unwrap_or(0);
+    println!(
+        "answered yes: {before} packets before the answer, {secs:.1} s received, {lost} lost, \
+         noise from {:.1} to {:.1} s",
+        begin as f64 / 48_000.0,
+        end as f64 / 48_000.0
+    );
+    let faults = roles::compare(&x[begin..=end])?;
+    for f in &faults {
+        println!("  fault {f}");
+    }
+    pass &= ok && before == 0 && lost == 0 && secs > 5.5 && faults.is_empty();
+    pass &= end - begin > 48_000 * 5 / 2;
+    println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
 fn burst_test(secs: f64) -> Outcome {
     println!("[2] noise bursts: delay of the copy, and does it echo?");
     let bursts = Killed(win::me(&["tone", "bursts", &(secs + 4.5).to_string()]).spawn()?);
