@@ -1,0 +1,14 @@
+[package]
+name = "aria-net"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chacha20poly1305 = { version = "0.11.0", default-features = false }
+getrandom = "0.4.4"
+hmac = "0.13.0"
+sha2 = "0.11.3"
+# Only the one cipher suite Aria uses.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+zeroize = "1.9.2"

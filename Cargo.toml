@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/aria-cli"]
+members = ["crates/aria-core", "crates/aria-net", "crates/aria-platform", "crates/aria-cli"]
 
 [profile.dev]
 opt-level = 1
+
+# The simulations run hours of audio.
+[profile.test]
+opt-level = 3

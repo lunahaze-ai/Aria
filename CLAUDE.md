@@ -3,20 +3,33 @@
 Tray utility that lets one pair of headphones play the sound of two or more computers on the same network.
 
 **Platforms:** Windows 11, Windows 10 and Linux. macOS was dropped on 2026-12-24.
-**Status:** Phase 0 (prove the risky parts, CLI only). Do not build UI before Phase 0 passes.
+**Status:** Phase 2 (secure connection), by the user's decision. Phase 1's gate is not met (dropouts on Wi-Fi, no full one-hour run). Phase 0 is still unproven on a real Linux computer and Windows 10. Do not build UI before Phase 0 passes.
 
 ## Commands
 
 ```powershell
 cargo clippy --all-targets
-cargo test
+cargo test                                               # includes 8 simulated hours, about 1 min
 cargo build --release                                          # standalone target/release/aria-cli.exe
 cargo run --release -p aria-cli -- suite                 # Windows capture tests, about 35 s
-cargo run --release -p aria-cli -- stream-suite          # streaming within one PC, about 50 s
+cargo run --release -p aria-cli -- stream-suite          # streaming within one PC, about 65 s
 cargo run --release -p aria-cli -- stream-suite toggle   # only the test that starts and stops listening
 cargo run --release -p aria-cli -- stream-suite soak     # one minute through the real send/listen commands
 cargo run --release -p aria-cli -- stream-suite churn    # capture gaps when other apps start and stop
+cargo run --release -p aria-cli -- stream-suite settled  # delay once the buffer has settled, about 1 min
+cargo run --release -p aria-cli -- stream-suite mix      # two senders at once, about 12 s
 cargo run --release -p aria-cli -- switch-suite          # switching capture mode by role, about 10 s
+```
+
+Between two computers (Windows for now). Pair once, then listen on one and send from the other:
+
+```powershell
+aria-cli pair                 # on the listener; then `aria-cli pair <its name or address>` on the other
+aria-cli listen 60
+aria-cli send <listener name or address> 60
+aria-cli find                 # computers that are listening or pairing now
+aria-cli listen 3600 0.0.0.0 target/times.txt   # also save when each packet arrived
+aria-cli replay target/times.txt                # try the current buffer on those times
 ```
 
 On Linux (needs PipeWire, WirePlumber and their tools; nothing to compile):
@@ -33,9 +46,15 @@ If it is force-killed midway, check the Windows volume by hand.
 
 ## Conventions
 
-- Plain UDP must never carry the user's own sound off this PC: `send` captures only its test-tone child process. Capturing everything is allowed over 127.0.0.1 only.
+- `crates/aria-core` makes no OS calls, so everything in it can be simulated.
+- `crates/aria-net` holds the protocol. Do not invent cryptography, and never log keys or pairing digits.
+- There is no unencrypted mode; do not add one. `send` still captures only its test-tone child process. Capturing everything is allowed over 127.0.0.1 only.
+- On Windows, do not add libraries that use `mio` or `tokio` networking: they crash where a VPN has hooked Winsock. See `DECISIONS.md`.
+- Names found on the network are untrusted; only the stored key says who a computer is.
+- Tests that need stored keys use their own `ARIA_PROFILE` and erase it. Never touch the user's own keys.
+- After `aria_net::Error::Interrupted`, pairing must stay off until the user starts it again.
 - Windows capture: ordinary loopback when only sending, exclude mode when also listening. Never play remote sound until `Role::may_play` is true.
-- Audio callbacks must not allocate, lock, log, do I/O or wait. (The Phase 0 spike does not follow this yet.)
+- Audio callbacks must not allocate, lock, log, do I/O or wait. Playback follows this, and debug builds stop on an allocation. The Windows capture thread does not follow it yet.
 - Never report a test as passed unless it was seen to pass. Ask the user to run anything needing a second computer or a human ear.
 - Record each design choice in `DECISIONS.md` with its reason and evidence.
 - Windows process loopback excludes a whole process *tree*. A test tone must not be a child of the capturing process.

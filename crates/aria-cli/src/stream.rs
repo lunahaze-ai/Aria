@@ -1,47 +1,47 @@
 //! Windows sender and the single-PC streaming measurement.
 
 use std::error::Error;
-use std::net::UdpSocket;
+use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aria_core::{FRAMES, SAMPLES};
+use aria_net::connection::Identity;
+use aria_net::link::{Server, Status, Transmitter};
+use aria_platform::store::{Paired, Store};
 use windows::Win32::Media::Audio::IAudioClient;
 use windows::Win32::Media::Audio::{
     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
 };
 
+use crate::keys::{self, PROFILE};
 use crate::listen::{self, Player};
-use crate::packet::{self, FRAMES, Packet, SAMPLES};
 use crate::roles::{self, Role};
 use crate::win::{self, Killed, OTHER_HZ, TONE_DBFS};
 
 type Outcome = Result<(), Box<dyn Error>>;
 
-/// Cuts captured sound into packets and sends them to a connected socket.
-struct Sender<'a> {
-    socket: &'a UdpSocket,
-    packet: Packet,
+/// Cuts captured sound into packets and sends them over an encrypted link.
+struct Sender {
+    link: Transmitter,
+    audio: [i16; SAMPLES],
     fill: usize,
+    packets: u64,
     failed: u64,
     last: Option<Instant>,
     longest: Duration,
 }
 
-impl<'a> Sender<'a> {
-    fn new(socket: &'a UdpSocket) -> Self {
-        let packet = Packet {
-            stream: std::process::id(),
-            seq: 0,
-            position: 0,
-            audio: [0; SAMPLES],
-        };
+impl Sender {
+    fn new(link: Transmitter) -> Self {
         Self {
-            socket,
-            packet,
+            link,
+            audio: [0; SAMPLES],
             fill: 0,
+            packets: 0,
             failed: 0,
             last: None,
             longest: Duration::ZERO,
@@ -54,14 +54,13 @@ impl<'a> Sender<'a> {
             self.longest = self.longest.max(now - last);
         }
         for &s in samples {
-            self.packet.audio[self.fill] = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            self.audio[self.fill] = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
             self.fill += 1;
             if self.fill == SAMPLES {
-                if self.socket.send(&packet::encode(&self.packet)).is_err() {
+                if !self.link.send(self.packets * FRAMES as u64, &self.audio) {
                     self.failed += 1;
                 }
-                self.packet.seq += 1;
-                self.packet.position += FRAMES as u64;
+                self.packets += 1;
                 self.fill = 0;
             }
         }
@@ -69,30 +68,63 @@ impl<'a> Sender<'a> {
 
     fn report(&self) {
         println!(
-            "sender: packets={} send errors={} longest pause={:.1} ms",
-            self.packet.seq,
+            "sender: packets={} not sent={} longest pause={:.1} ms",
+            self.packets,
             self.failed,
             self.longest.as_secs_f64() * 1e3
         );
     }
 }
 
-/// Sends to another computer. Nothing is encrypted yet, so this captures only the
-/// test-tone child process and can never pick up the user's other sound.
-pub fn send_test_tone(address: &str, port: u16, secs: f64) -> Outcome {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect((address, port))?;
-    let tone = Killed(win::me(&["tone", "on", &(secs + 2.0).to_string()]).spawn()?);
-    println!("sending a {OTHER_HZ} Hz test tone to {address}:{port} for {secs} s");
+/// Sends to a paired computer. Until there is a proper way to choose what is shared, this
+/// captures only the test-tone child process, never the user's other sound.
+pub fn send_test_tone(who: &str, secs: f64, high: bool) -> Outcome {
+    let identity = Arc::new(keys::store()?.identity()?);
+    let expected = keys::may_answer(who)?;
+    let mut link = Err(aria_net::Error::TimedOut);
+    for place in keys::locate(who)? {
+        link = Transmitter::start(place, identity.clone(), expected.clone());
+        if link.is_ok() {
+            break;
+        }
+    }
+    let link = link.map_err(|e| format!("could not send to {who}: {e}"))?;
+    let (name, hz) = if high {
+        ("other", win::OWN_HZ)
+    } else {
+        ("on", OTHER_HZ)
+    };
+    let tone = Killed(win::me(&["tone", name, &(secs + 2.0).to_string()]).spawn()?);
+    println!(
+        "sending a {hz} Hz test tone to {}, encrypted, for {secs} s",
+        keys::name_of(link.peer())
+    );
     let client = win::activate(
         tone.0.id(),
         PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
     )?;
-    let mut sender = Sender::new(&socket);
-    let gaps = win::capture(&client, secs, |samples| sender.push(samples))?;
+    let mut sender = Sender::new(link);
+    let mut ended = None;
+    let gaps = win::capture_while(&client, secs, |samples| {
+        sender.push(samples);
+        match sender.link.status() {
+            Some(Status::Lost) => println!("contact lost; trying to restore it"),
+            Some(Status::Back) => println!("contact restored"),
+            Some(Status::Ended(e)) => ended = Some(e),
+            None => {}
+        }
+        ended.is_none()
+    })?;
     sender.report();
     println!("capture gaps={gaps}");
-    Ok(())
+    match ended {
+        None => Ok(()),
+        Some(aria_net::Error::Closed) => {
+            println!("the other computer stopped listening");
+            Ok(())
+        }
+        Some(e) => Err(e.into()),
+    }
 }
 
 /// Stand-in for the real app: one process that sends all sound except its own, over 127.0.0.1
@@ -101,15 +133,17 @@ pub fn send_test_tone(address: &str, port: u16, secs: f64) -> Outcome {
 ///
 /// `toggle`: start and stop listening every `TOGGLE`, and check the stream against known noise.
 pub fn loop_role(secs: f64, toggle: bool) -> Outcome {
-    let inbound = UdpSocket::bind("127.0.0.1:0")?;
-    let outbound = UdpSocket::bind("127.0.0.1:0")?;
-    outbound.connect(inbound.local_addr()?)?;
+    let (hearing, heard) = (Identity::generate()?, Arc::new(Identity::generate()?));
+    let allowed = *heard.public();
+    let here = std::net::Ipv4Addr::LOCALHOST.into();
+    let server = Server::open(here, 0, Arc::new(hearing), move |k| *k == allowed)?;
+    let address = server.address();
     let role = Arc::new(Role::default());
     let shared = role.clone();
     let listener = thread::spawn(move || {
-        listen_by_role(inbound, secs, toggle, &shared).map_err(|e| e.to_string())
+        listen_by_role(server, secs, toggle, &shared).map_err(|e| e.to_string())
     });
-    let mut sender = Sender::new(&outbound);
+    let mut sender = Sender::new(Transmitter::start(address, heard, |_| true)?);
     let sent = std::cell::Cell::new(0);
     let mut switches = Vec::new();
     roles::capture(
@@ -117,7 +151,7 @@ pub fn loop_role(secs: f64, toggle: bool) -> Outcome {
         secs,
         |samples| {
             sender.push(samples);
-            sent.set(sender.packet.seq);
+            sent.set(sender.packets);
         },
         |excluding, _| switches.push((sent.get() as f64 * 0.005, excluding)),
     )?;
@@ -162,7 +196,7 @@ const TOGGLE: Duration = Duration::from_millis(1200);
 /// Receives throughout, but plays only while listening is on and capture has confirmed that
 /// Aria's own sound is excluded. Returns the received left channel when `toggle` is set.
 fn listen_by_role(
-    socket: UdpSocket,
+    mut server: Server,
     secs: f64,
     toggle: bool,
     role: &Role,
@@ -170,34 +204,47 @@ fn listen_by_role(
     let start = Instant::now();
     let mut received = Vec::new();
     let mut player: Option<Player> = None;
-    let mut underruns = 0;
-    listen::receive(socket, secs, |packet| {
-        let periods = start.elapsed().as_millis() / TOGGLE.as_millis();
-        let wanted = !toggle || periods % 2 == 1;
-        if wanted {
-            role.listening.store(true, SeqCst);
-            if player.is_none() && role.may_play.load(SeqCst) {
-                player = Some(Player::start()?);
+    let mut interrupted = false;
+    listen::receive(
+        &mut server,
+        secs,
+        |_| "itself".into(),
+        |packet| {
+            let periods = start.elapsed().as_millis() / TOGGLE.as_millis();
+            let wanted = !toggle || periods % 2 == 1;
+            if wanted {
+                role.listening.store(true, SeqCst);
+                if player.is_none() && role.may_play.load(SeqCst) {
+                    player = Some(Player::start()?);
+                }
+            } else {
+                // Stop playing first: only then may capture go back to ordinary loopback.
+                if let Some(p) = player.take() {
+                    println!("player: {}", p.report());
+                    interrupted |= p.faults() != [0; 3];
+                    p.stop();
+                }
+                role.listening.store(false, SeqCst);
             }
-        } else {
-            // Stop playing first: only then may capture go back to ordinary loopback.
-            if let Some(p) = player.take() {
-                underruns += p.underruns();
+            if let Some(packet) = packet {
+                if let Some(p) = &mut player {
+                    p.push(&packet);
+                }
+                if toggle {
+                    received.extend(packet.audio.iter().step_by(2));
+                }
             }
-            role.listening.store(false, SeqCst);
-        }
-        if let Some((audio, missing)) = packet {
-            if let Some(p) = &mut player {
-                p.push(audio, missing);
-            }
-            if toggle {
-                received.extend(audio.iter().step_by(2));
-            }
-        }
-        Ok(())
-    })?;
-    underruns += player.map_or(0, |p| p.underruns());
-    println!("player: underruns={underruns}");
+            Ok(())
+        },
+    )?;
+    if let Some(p) = player {
+        println!("player: {}", p.report());
+        interrupted |= p.faults() != [0; 3];
+        p.stop();
+    }
+    if interrupted {
+        return Err("playback was interrupted".into());
+    }
     Ok(received)
 }
 
@@ -234,13 +281,65 @@ fn find_copies(x: &[f32]) -> (Vec<(f64, f64, f64)>, usize) {
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let (peak, lag) = best.expect("lags");
         let near = (2 * lag - 48..2 * lag + 48).map(dot).fold(0.0, f64::max);
-        out.push((lag as f64 / 48.0, peak / energy, near / energy));
+        // Drift correction shifts sound by fractions of a sample, which weakens the match but not
+        // the sound, so take the strength from the energy where the match was found.
+        let copy: f64 = x[i + lag - 8..i + lag + burst + 8]
+            .iter()
+            .map(|s| (*s as f64).powi(2))
+            .sum();
+        let strength = if peak / energy > 0.5 {
+            (copy / energy).sqrt()
+        } else {
+            0.0
+        };
+        out.push((lag as f64 / 48.0, strength, near / energy));
         i += 48 * (win::BURST_PERIOD_MS - 50);
     }
     (out, foreign)
 }
 
-/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak" or "churn".
+/// Three sets of throwaway keys for the real `send` and `listen` commands, erased afterwards.
+/// The first is the listener, paired with the other two.
+struct TestKeys([Store; 3]);
+
+const TEST_KEYS: [&str; 3] = ["test listener", "test sender 1", "test sender 2"];
+
+impl TestKeys {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let open = |i: usize| Store::open(TEST_KEYS[i]);
+        let keys = Self([open(0)?, open(1)?, open(2)?]);
+        for s in &keys.0 {
+            s.erase()?; // left over if an earlier run was killed
+        }
+        let public =
+            |i: usize| -> Result<_, Box<dyn Error>> { Ok(*keys.0[i].identity()?.public()) };
+        for i in [1, 2] {
+            let pair = |key, name: &str| Paired {
+                key,
+                name: name.into(),
+            };
+            keys.0[0].remember(pair(public(i)?, TEST_KEYS[i]))?;
+            keys.0[i].remember(pair(public(0)?, TEST_KEYS[0]))?;
+        }
+        Ok(keys)
+    }
+
+    fn command(&self, who: usize, args: &[&str]) -> std::io::Result<Child> {
+        win::me(args).env(PROFILE, TEST_KEYS[who]).spawn()
+    }
+}
+
+impl Drop for TestKeys {
+    fn drop(&mut self) {
+        for s in &self.0 {
+            if let Err(e) = s.erase() {
+                eprintln!("could not remove test keys: {e}");
+            }
+        }
+    }
+}
+
+/// `only` runs a single test, "tone", "bursts", "toggle", "privacy", "soak", "churn", "settled" or "mix".
 pub fn suite(only: Option<&str>) -> Outcome {
     let wanted = |name| only.is_none_or(|o| o == name);
     if wanted("tone") {
@@ -253,13 +352,19 @@ pub fn suite(only: Option<&str>) -> Outcome {
         tone_test(55.0, true)?;
     }
     if wanted("bursts") {
-        burst_test()?;
+        burst_test(8.5)?;
+    }
+    if only == Some("settled") {
+        burst_test(50.0)?;
     }
     if wanted("toggle") {
         toggle_test()?;
     }
     if wanted("privacy") {
         privacy_test()?;
+    }
+    if wanted("mix") {
+        mix_test()?;
     }
     Ok(())
 }
@@ -339,15 +444,29 @@ fn dropouts(x: &[f32]) -> Vec<(f64, f64)> {
     out
 }
 
+/// Median level of the test tone over 0.1 s pieces. Drift correction varies the pitch by a few
+/// hundredths of a percent, which would smear a single long measurement.
+fn steady_level(x: &[f32], hz: f64) -> f64 {
+    let mut levels: Vec<f64> = x
+        .as_chunks::<4800>()
+        .0
+        .iter()
+        .map(|c| win::level(c, hz))
+        .collect();
+    levels.sort_by(f64::total_cmp);
+    levels.get(levels.len() / 2).copied().unwrap_or(-200.0)
+}
+
 /// `commands`: use the real send and listen commands instead of the combined app stand-in.
 fn tone_test(secs: f64, commands: bool) -> Outcome {
     println!("[1] steady tone for {secs} s: is the streamed copy present and unbroken?");
     let run = (secs + 3.0).to_string();
+    let keys = TestKeys::new()?;
     let (tone, aria) = if commands {
-        let listener = win::me(&["listen", &run, "127.0.0.1"]).spawn()?;
+        let listener = keys.command(0, &["listen", &run, "127.0.0.1"])?;
         thread::sleep(Duration::from_millis(300));
         // The sender's process tree contains the test tone, and nothing else audible.
-        (win::me(&["send", "127.0.0.1", &run]).spawn()?, listener)
+        (keys.command(1, &["send", "127.0.0.1", &run])?, listener)
     } else {
         let tone = win::me(&["tone", "on", &(secs + 5.0).to_string()]).spawn()?;
         (tone, win::me(&["loop", &run]).spawn()?)
@@ -376,7 +495,7 @@ fn tone_test(secs: f64, commands: bool) -> Outcome {
         let lost: f64 = gaps.iter().map(|g| g.1).sum();
         println!(
             "{name}: {:.1} dB, {} gaps totalling {lost:.0} ms in {:.1} s",
-            win::level(x, OTHER_HZ),
+            steady_level(x, OTHER_HZ),
             gaps.len(),
             x.len() as f64 / 48_000.0
         );
@@ -412,21 +531,16 @@ fn toggle_test() -> Outcome {
     let mut heard_ok = true;
     let periods = sounding(&played);
     for &(from, to) in &periods {
+        // Drift correction resamples what is played, so it cannot match the source exactly as the
+        // stream must. Look for silences; `loop` itself fails if the player altered anything.
+        let gaps = dropouts(&played[from..to]);
         // Playback also repeats any Windows gap that was in the stream.
-        let verdict = match roles::compare(&played[from..to]) {
-            Ok(f) if f.is_empty() => "matches the source".into(),
-            Ok(f) if f.iter().all(|f| f.is_windows_gap()) => "matches, with a Windows gap".into(),
-            Ok(f) => {
-                heard_ok = false;
-                f.iter()
-                    .map(|f| format!("FAULT {f}"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            }
-            Err(e) => {
-                heard_ok = false;
-                e
-            }
+        let windows = gaps.iter().all(|(_, ms)| (ms - 31.3).abs() < 1.5);
+        heard_ok &= windows;
+        let verdict = match (gaps.is_empty(), windows) {
+            (true, _) => "unbroken".into(),
+            (_, true) => "unbroken, apart from a Windows gap".into(),
+            _ => format!("FAULT: silences at (s, ms) {gaps:.1?}"),
         };
         println!(
             "Aria played {:.2} to {:.2} s: {verdict}",
@@ -454,10 +568,11 @@ fn sounding(x: &[f32]) -> Vec<(usize, usize)> {
 /// Runs the real `send` and `listen` commands while an unrelated app plays 1 kHz.
 fn privacy_test() -> Outcome {
     println!("[3] send/listen commands: does another app's sound stay out of the stream?");
+    let keys = TestKeys::new()?;
     let other = Killed(win::me(&["tone", "other", "9"]).spawn()?);
-    let mut listener = Killed(win::me(&["listen", "7", "127.0.0.1"]).spawn()?);
+    let mut listener = Killed(keys.command(0, &["listen", "7", "127.0.0.1"])?);
     thread::sleep(Duration::from_millis(300));
-    let mut sender = Killed(win::me(&["send", "127.0.0.1", "6"]).spawn()?);
+    let mut sender = Killed(keys.command(1, &["send", "127.0.0.1", "6"])?);
     thread::sleep(Duration::from_millis(1200));
     // Record only what the listener plays, and separately prove the other app was audible.
     let client = win::activate(
@@ -482,11 +597,73 @@ fn privacy_test() -> Outcome {
     Ok(())
 }
 
-fn burst_test() -> Outcome {
-    println!("[2] noise bursts: delay of the copy, and does it echo?");
-    let bursts = Killed(win::me(&["tone", "bursts", "13"]).spawn()?);
-    let mut aria = Killed(win::me(&["loop", "11"]).spawn()?);
+/// Two real senders to one listener. The second starts later and leaves early, and the first
+/// must play on undisturbed.
+fn mix_test() -> Outcome {
+    println!("[6] two senders at once: are both heard, and does one leave the other alone?");
+    let keys = TestKeys::new()?;
+    let mut listener = Killed(keys.command(0, &["listen", "11", "127.0.0.1"])?);
+    thread::sleep(Duration::from_millis(300));
+    let mut first = Killed(keys.command(1, &["send", "127.0.0.1", "11"])?);
+    thread::sleep(Duration::from_millis(1200));
+    let pid = listener.0.id();
+    let recorder = thread::spawn(move || -> Result<Vec<f32>, String> {
+        win::init_com().map_err(|e| e.to_string())?;
+        win::activate(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+            .map_err(|e| e.to_string())
+            .and_then(|c| left(&c, 8.5).map_err(|e| e.to_string()))
+            .map(|mut x| x.split_off(9600))
+    });
     thread::sleep(Duration::from_millis(1500));
+    let mut second = Killed(keys.command(2, &["send", "127.0.0.1", "3", "high"])?);
+    let x = recorder.join().expect("recorder panicked")?;
+    let ok = second.0.wait()?.success() & listener.0.wait()?.success() & first.0.wait()?.success();
+    let part = |from: f64, to: f64| &x[(from * 48e3) as usize..(to * 48e3) as usize];
+    let mut pass = ok;
+    // Seconds into the recording; the second sender plays from about 1.6 to 4.7 s.
+    for (name, from, to, high) in [
+        ("before", 0.2, 1.0, false),
+        ("during", 2.5, 4.0, true),
+        ("after", 5.5, 8.0, false),
+    ] {
+        let x = part(from, to);
+        let levels = [OTHER_HZ, win::OWN_HZ].map(|hz| steady_level(x, hz));
+        println!(
+            "{name}: first {:.1} dB, second {:.1} dB",
+            levels[0], levels[1]
+        );
+        pass &= (levels[0] - TONE_DBFS).abs() < 0.5;
+        pass &= if high {
+            (levels[1] - TONE_DBFS).abs() < 0.5
+        } else {
+            levels[1] < win::ABSENT_DBFS
+        };
+    }
+    let gaps = dropouts(&x);
+    // The level of the first tone in every 0.1 s, throughout the second one's coming and going.
+    let steady = x
+        .as_chunks::<4800>()
+        .0
+        .iter()
+        .map(|c| win::level(c, OTHER_HZ))
+        .fold((0.0f64, -200.0f64), |r, l| (r.0.min(l), r.1.max(l)));
+    println!(
+        "first sender throughout: {:.1} to {:.1} dB, {} gaps",
+        steady.0,
+        steady.1,
+        gaps.len()
+    );
+    pass &= gaps.is_empty() && steady.1 - steady.0 < 0.5;
+    println!("=> {}\n", if pass { "PASS" } else { "FAIL" });
+    Ok(())
+}
+
+/// Measures the delay over the last 8.5 s of `secs`.
+fn burst_test(secs: f64) -> Outcome {
+    println!("[2] noise bursts: delay of the copy, and does it echo?");
+    let bursts = Killed(win::me(&["tone", "bursts", &(secs + 4.5).to_string()]).spawn()?);
+    let mut aria = Killed(win::me(&["loop", &(secs + 2.5).to_string()]).spawn()?);
+    thread::sleep(Duration::from_secs_f64(secs - 7.0));
     // Ordinary loopback records the original and Aria's copy together on one clock.
     let client = win::endpoint_loopback()?;
     let x = left(&client, 8.5)?;

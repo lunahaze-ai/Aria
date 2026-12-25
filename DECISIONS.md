@@ -42,9 +42,11 @@
 Muting the output also mutes the remote sound Aria plays through it. Muting per app is ruled out above.
 **Proposal:** while a Windows PC is itself listening, do not mute its output; show "Also play sound here" as on and unavailable. Needs the user's decision.
 
-## Open: network hook on the development PC
+## 2026-12-24: Avoid event-driven socket libraries on Windows
 
-`rustup` 1.29.3 crashed (segmentation fault) while opening a connection with its default and native-tls backends, but worked with its curl backend. Astrill VPN installs a Winsock hook (`ASProxy64.dll`) here, which is a suspect, not a confirmed cause. Check this before choosing Aria's network library, since users may have similar VPNs.
+Astrill VPN puts a component (`ASProxy64.dll`) into every program that uses the network. On this PC, a program crashes (segmentation fault) as soon as it registers a socket with `mio` 1.2.6. A 20-line test showed it: ordinary sockets work, creating a `mio` poll works, registering a socket crashes. `tokio` networking is built on `mio`, so it would be affected too. `rustup`'s crash here may have the same cause.
+
+**Rule:** on Windows, Aria uses ordinary blocking sockets and system services only. Check this before adding any library that opens connections, including an updater in Phase 4.
 
 ## 2026-12-24: Streaming works within one PC
 
@@ -108,6 +110,156 @@ The delay is measured digitally, from the original to the copy on the same outpu
 - Exclude mode's 31.3 ms gaps still occur when other apps start or stop. The test lists them separately and does not count them as Aria's faults.
 - The fixed 30 ms playback buffer ran out once in the six runs, for 20 ms. Phase 1's adaptive buffer should replace it.
 - Finding the join runs on the capture thread. Phase 1 should move it off, to meet the real-time rules.
+
+## 2026-12-24: Phase 1 started before Phase 0 is complete
+
+The user chose to start Phase 1 while a real Linux computer and Windows 10 are still untested. Both must be proven before Phase 0 can pass.
+
+## 2026-12-24: Adaptive jitter buffer and drift correction
+
+**Choice:** one `JitterBuffer` per remote computer, in `aria-core`, which makes no OS calls. The network thread hands packets to the audio callback through an `rtrb` ring, and the callback owns the buffer.
+- **Target delay:** 99th percentile of arrival jitter over 10 s, plus the largest recent request from the output device, plus 3 ms. Limited to 15-120 ms. Starts at 40 ms.
+- **Growing:** at once when a packet arrives later than the target allows. (Later extended, see "The buffer remembers Wi-Fi's bad moments".) **Shrinking:** after 30 s without trouble (10 s at the start), then slowly, by playing up to 300 ppm faster. During digital silence, extra delay is cut out directly.
+- **Gaps:** the last 5 ms is repeated, fading to silence within 20 ms, then blended into the real sound.
+- **Backlogs:** sound more than 180 ms late is skipped. Sound that piled up while nothing was playing is skipped to the target.
+
+**Resampler:** `rubato` 5.1.1 `Async` sinc, 128-point filter, which adds 1.3 ms. Its cheaper `Slip` was tried first and rejected: at 10 kHz it made the level dip by 2.07 dB, against 0.006 dB for the sinc filter.
+**Cost:** about 200 s of processor time for 8 simulated hours, or 0.7% of one core per stream on the development PC (limit 5%).
+
+**Simulated evidence** (`cargo test`)
+- 8 hours at +200 and -200 ppm: no dropouts, delay within 1.2 ms after the first 5 minutes, speed within 40 ppm of the clock difference. Run once with the real filter; the regular test uses a short filter, which gave the same figures.
+- Jitter up to 100 ms, loss up to 10%, duplicates, reordering, a 5 s outage and a 5 s pause also pass.
+- Any memory allocation in the buffer ends the test. The same check runs in the real audio callback in debug builds.
+
+**Measured within one PC:** the target settled at 19.5 ms, and the delay from the original sound to Aria's copy at 83 ms. It is about 105 ms in the first seconds, while the buffer is still cautious.
+
+**Seen once, not explained:** the sending side paused for 45 ms in one run of the debug build. The 40 ms starting buffer ran out once, for 41 ms, then grew to 67 ms. Later runs had no such pause.
+
+**Still open**
+- The 83 ms delay is above the 60 ms goal. Only about 20 ms of it is this buffer. Next suspects: exclude mode's extra 20 ms and the output device's 22 ms buffer.
+- Once senders stop sending during silence, the buffer must index packets by `position`, not `seq`. Otherwise a pause under 0.5 s looks like jitter and adds delay.
+- Phase 1's gate also needs a one-hour real run.
+
+## 2026-12-24: Mixer and limiter
+
+**Choice:** `Mixer` in `aria-core` has four fixed channels, each with its own jitter buffer and volume. They are summed in 32-bit float and pass through one limiter.
+- **Fades:** 80 ms at the first sound of a sender and when listening stops. Volume changes move at the same rate. No command or UI sets the volume yet.
+- **Limiter:** looks 2 ms ahead, which delays all sound by 2 ms. Its ceiling is 0.98 of full scale, so one computer playing alone is almost never touched. Below the ceiling the sound passes bit for bit. The gain recovers with a time constant of 100 ms.
+- **Senders:** `listen` accepts up to four. A fifth is refused until a channel has had no packets for 2 s.
+
+**Simulated evidence** (`cargo test`)
+- Four full-volume senders never pass the ceiling. Neither does a jump to four times full scale from one sample to the next, or a single click.
+- A silent sender that loses packets, starts late and leaves does not change one bit of another sender's sound.
+- Fades and volume changes make no clicks, a channel can pass to a new sender, and nothing allocates memory.
+- Mixing four senders for 10 s took 0.31 s of processor time, about 0.8% of a core per sender.
+
+**Measured within one PC** (`stream-suite mix`, three runs): two real senders were both heard at -40.0 dB. The first stayed at -40.0 dB with no gaps while the second joined and left.
+
+**Found by a test:** the limiter's recovery stalled just short of full level because of rounding, so it would never have switched off. Fixed.
+
+**Not tested:** the limiter on real loud sound (test sounds are quiet on purpose), more than two real senders, and senders on other computers.
+**Known:** an underrun is counted when a sender stops, because nothing announces the end of a stream yet.
+
+## 2026-12-24: Phase 1's gate is not met; Phase 2 started by the user's decision
+
+**Real run between two computers:** the other computer (Wi-Fi) sent the test tone to the development PC (cable). It was meant to last an hour, but the log ends after about 4 minutes of sound.
+- **6 dropouts**, against a limit of 1 an hour. Four came in the first 25 s. Two more came about 150 s in, after the buffer had shrunk from 82 to about 50 ms.
+- No packets were covered or skipped. The buffer's delay moved between 46 and 95 ms.
+- The user heard the tone as steady and noticed no pitch changes.
+
+**Cause of the later dropouts:** 30 s after a late packet the target delay falls within seconds, so the next Wi-Fi delay finds no margin. The buffer is behaving as designed; the design forgets too soon.
+
+**Decision:** the user chose to start Phase 2 anyway.
+
+**Still to do for the gate**
+- Repeat the full hour, with the buffer changes under "The buffer remembers Wi-Fi's bad moments". Clock drift between two real computers is not proven until then.
+
+## 2026-12-24: Secure connection
+
+**Status:** the protocol is in `crates/aria-net`, and `send` and `listen` use it. The unencrypted mode is gone. See "Encrypted links in use" below.
+
+**Control connection:** TCP with Noise `XX_25519_ChaChaPoly_BLAKE2s`, from `snow` 0.10.3. Each computer has one permanent key. A paired computer is recognised by that key, and anyone else is refused.
+
+**Pairing:** both screens show six digits, valid for 60 s, and both people must confirm. This changes the brief, which had only one side confirm. The digits come from the handshake and two random numbers. The caller commits to its number before seeing the other's, as in Bluetooth numeric comparison. Without that, someone in the middle could try values until the digits matched.
+
+**Audio packets:** ChaCha20-Poly1305 with a new random key for every stream, sent over the control connection. The sequence number is the nonce and the header is authenticated. A packet is 998 bytes. Each is accepted once, and only within 1,024 packets (5 s) of the newest.
+`chacha20poly1305` is used directly here, so the key, the nonce and the authenticated header are all explicit. `snow` could do it too.
+
+**Evidence** (`cargo test -p aria-net`)
+- With someone in the middle, the digits differed in all 100 tries. Passing the pairing messages through unchanged is rejected.
+- Changing any byte the caller sends on the control connection is noticed. So is changing any bit of an audio packet.
+- Replayed, forged, too old and wrongly sized packets are refused, and do not disturb the real stream.
+- 1,500 junk connections, 500,000 junk messages and 50,000 junk audio packets caused no crash.
+- Encrypting and decrypting one stream takes 0.09% of a core.
+
+## 2026-12-24: Encrypted links in use, unencrypted mode removed
+
+**Choice**
+- The computer that is heard calls the listener, so only the listener needs an open port: 47800, TCP for control and UDP for audio.
+- Each side shows every second that it is still there. After 10 s of silence the link counts as lost, and the sender tries again after 0.5 s, then less often, up to every 10 s. Every new link gets a new audio key.
+- Running `send` is the permission to be heard. Being paired is not enough to hear anyone.
+- `send` still captures only Aria's own test tone, although the link is now encrypted. Sending real sound needs a proper way to choose and see what is shared.
+
+**Keys** are in Windows Credential Manager, or the Secret Service on Linux, through the `keyring-core` 1.1.0 family. The all-in-one `keyring` crate was an alpha version. Entries are marked for this computer only, because by default Windows may copy them to a user's other computers on a company network. Damaged keys are reported, never silently replaced.
+
+**Weakness found and fixed:** after the random numbers are exchanged, the caller can work out the digits before anyone sees them. By hanging up and calling again, an attacker could have kept trying until the digits matched. Now any failure after that point ends pairing until the user starts it again. A stranger on the network can therefore interrupt pairing, but not get a second guess.
+
+**Evidence**
+- `cargo test`: five computers call and the fifth is turned away; strangers, old unencrypted packets and junk are refused while a real stream plays on; a link returned 0.4 s after a vanished listener came back.
+- With the real commands on one PC, using throwaway keys: pairing succeeded only when both sides said yes, and an unpaired sender was refused.
+- All sound tests passed over the encrypted link. Delay is unchanged: 105.8 ms in the first seconds, against 102.6-108.6 ms before.
+
+**Between two real computers** (sender on Wi-Fi, listener on cable; the listener's log covers 126 s of a planned 180 s)
+- Pairing worked: the listener showed the digits and then the other computer's name, and the encrypted tone played.
+- Wi-Fi was switched off twice on the sender. No sound arrived for 6.0 s and then for about 7.5 s. Both times a new link with a new key was made without anyone doing anything, and sound returned.
+- Sound itself was poor after the second return: 13 dropouts in 41 s, with the buffer at its 120 ms limit and arrivals uneven by up to 178 ms. Before that there were 3 dropouts in the first 7 s, then none in 30 s until the first cut.
+
+**Not known:** how soon sound returned after Wi-Fi itself was back, so the 3 s goal is not proven. The planned 20 s failure does not appear in the log.
+**Not tested:** a failure longer than 10 s, the goodbye between two computers, sleep and wake, and anything on Linux. The Linux key storage is only known to compile.
+
+**Still to do in Phase 2**
+- Ending a link at once when its computer is forgotten.
+- Coverage-guided fuzzing, a check of dependencies for known vulnerabilities, and a review by someone who knows security.
+
+## 2026-12-24: Finding computers by name
+
+**Choice**
+- While `listen` or `pair` runs, the computer announces its name as `_aria-audio._tcp.local`. It says goodbye when it stops. At other times it is not announced.
+- Windows uses its own DNS-SD service (Windows 10 and later). Linux uses `mdns-sd` 0.23.1. That library crashed on this PC, see "Avoid event-driven socket libraries on Windows".
+- An announced name only tells Aria where to connect, because anyone on the network can announce any name. `send <name>` then accepts only the key stored for that name.
+- A computer can have several addresses, including those of a VPN. Those on the same local network are tried first. Typing an address still works.
+
+**Evidence, on one PC with throwaway keys:** finding, pairing and sending by name worked. After the listener stopped, it was no longer found. A listener with the right name but another key was refused.
+
+**Not tested:** two real computers, two computers with the same name, and Linux, where this and the key storage are only known to compile.
+
+**Known limit:** if the listener's address changes while connected, the sender keeps trying the old one until `send` is started again.
+
+**Unexplained:** the `mix` sound test failed once, right after these checks, and its details were not kept. It passed in the five runs after that. It does not use discovery.
+
+## 2026-12-24: The buffer remembers Wi-Fi's bad moments
+
+**Choice**
+- The buffer remembers the latest packet of each 10 s for 10 minutes, and the second-worst of them sets a minimum delay. One bad moment adds no lasting delay; a second one within 10 minutes does.
+- After running out, playback resumes only when 30 ms of sound (or half the target, if less) will be left after catching up. Before, it resumed on the first packets of a rush and ran out again 10 ms later, as seen in the real log.
+- If packets keep arriving for 0.2 s but playback still cannot resume, the network has become slower for good, and the buffer takes that as normal.
+- A computer that returns after a lost connection keeps its learned delay and clock speed, if it gets the same channel.
+
+**Evidence, simulated only.** Four hours of each kind of Wi-Fi: packets held back for a moment, in groups, then delivered in a rush. "Unavoidable" counts moments too long for the 120 ms limit; two close together may cause one fault.
+
+| Wi-Fi | Faults an hour before | After | Unavoidable | Median delay before | After |
+|---|---|---|---|---|---|
+| good | 27 | 9 | 0 | 38 ms | 53 ms |
+| typical | 37 | 17 | 3.5 | 72 ms | 92 ms |
+| rough | 121 | 64 | 65 | 118 ms | 120 ms |
+
+- The profiles are guesses based on two short logs. They are not recordings of real Wi-Fi.
+- **Alternatives:** counting the single worst moment gave 6, 12.5 and 80.5 faults (measured before the last changes to resuming), but a median of 64 and 106 ms on good and typical Wi-Fi. Holding the delay for 5 minutes was worse than the chosen rule on both faults and delay on good Wi-Fi.
+- All sound tests on one PC passed, with unchanged delay (106.0 ms in the first seconds).
+
+**Not solved:** even good simulated Wi-Fi is above the goal of 1 dropout an hour. Rough Wi-Fi cannot reach it within 120 ms. Both the 60 ms and the 1-an-hour goal probably need a cable, or a higher limit.
+
+**Next evidence:** `listen` can save when each packet arrived, and `replay` runs the buffer on such a file. The file holds only channel, connection start, packet number and time.
 
 ## Proposed: Linux capture through a virtual output
 

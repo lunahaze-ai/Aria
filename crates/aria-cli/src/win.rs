@@ -306,12 +306,25 @@ impl Drop for Recorder {
 
 /// Feeds interleaved 48 kHz stereo to `sink` for `secs`; returns the number of gaps.
 pub fn capture(client: &IAudioClient, secs: f64, mut sink: impl FnMut(&[f32])) -> Result<u32> {
+    capture_while(client, secs, |samples| {
+        sink(samples);
+        true
+    })
+}
+
+/// Like `capture`, but also ends when `sink` returns false.
+pub fn capture_while(
+    client: &IAudioClient,
+    secs: f64,
+    mut sink: impl FnMut(&[f32]) -> bool,
+) -> Result<u32> {
+    let mut wanted = true;
     let _priority = AudioPriority::new()?;
     let mut recorder = Recorder::start(client.clone())?;
     let start = Instant::now();
-    while start.elapsed().as_secs_f64() < secs {
+    while wanted && start.elapsed().as_secs_f64() < secs {
         recorder.wait();
-        recorder.drain(|_, samples| sink(samples))?;
+        recorder.drain(|_, samples| wanted &= sink(samples))?;
     }
     Ok(recorder.gaps)
 }

@@ -1,6 +1,10 @@
-//! Phase 0 spikes. Never shipped.
+//! Aria from the command line, and its tests with real sound.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static GUARD: aria_core::realtime::Guard = aria_core::realtime::Guard;
+
+mod keys;
 mod listen;
-mod packet;
 #[cfg(windows)]
 mod roles;
 #[cfg(windows)]
@@ -9,31 +13,56 @@ mod stream;
 mod win;
 
 use std::error::Error;
-use std::net::UdpSocket;
+use std::sync::Arc;
+
+use aria_net::link::Server;
 
 const USAGE: &str = "usage:
-  aria-cli listen [seconds] [local ip]  play test tones sent by another computer
-  aria-cli send <address> [seconds]     Windows: send ONLY Aria's own test tone, unencrypted
+  aria-cli find                         list computers that are listening or pairing now
+  aria-cli pair [name or address]       pair two computers: run it on one, then with its name on the other
+  aria-cli paired                       list paired computers
+  aria-cli forget <number>              unpair one
+  aria-cli listen [seconds] [local ip] [file]
+                                        play test tones sent by up to four paired computers,
+                                        and save when each packet arrived
+  aria-cli replay <file>                try the playback buffer on saved arrival times
+  aria-cli send <name or address> [seconds] [high]   Windows: send only Aria's own test tone to a paired computer
   aria-cli suite                        Windows: capture tests
-  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn]   Windows: streaming tests within this PC
+  aria-cli stream-suite [tone|bursts|toggle|privacy|soak|churn|settled|mix]   Windows: streaming tests within this PC
   aria-cli switch-suite                 Windows: switching capture mode by role";
 
 const PORT: u16 = 47_800;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let secs = |i: usize| args.get(i).map_or(Ok(60.0), |s| s.parse::<f64>());
     match args.first() {
-        Some(&"listen") if args.len() <= 3 => {
+        Some(&"pair") if args.len() <= 2 => keys::pair(args.get(1).copied()),
+        Some(&"find") if args.len() == 1 => keys::find(),
+        Some(&"paired") => keys::list(),
+        Some(&"forget") if args.len() == 2 => keys::forget(args[1]),
+        Some(&"replay") if args.len() == 2 => listen::replay(args[1]),
+        Some(&"listen") if args.len() <= 4 => {
             let ip = args.get(2).copied().unwrap_or("0.0.0.0");
-            println!("listening on {ip}, UDP port {PORT}");
-            listen::run(UdpSocket::bind((ip, PORT))?, secs(1)?)
+            println!("listening on {ip}, TCP and UDP port {PORT}");
+            let identity = Arc::new(keys::store()?.identity()?);
+            let server = Server::open(ip.parse()?, PORT, identity, keys::is_paired)?;
+            // Only when others can reach it.
+            let _announcement = (ip == "0.0.0.0").then(keys::announce);
+            listen::run(server, secs(1)?, args.get(3).copied(), keys::name_of)
         }
         #[cfg(windows)]
-        Some(&"send") if (2..=3).contains(&args.len()) => {
+        Some(&"send") if (2..=4).contains(&args.len()) => {
             win::init_com()?;
-            stream::send_test_tone(args[1], PORT, secs(2)?)
+            stream::send_test_tone(args[1], secs(2)?, args.get(3) == Some(&"high"))
         }
         #[cfg(windows)]
         Some(&"stream-suite") => {
